@@ -22,6 +22,25 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// Largest linear gain [`OutputControl::set_gain`] accepts (+12 dB).
 pub const MAX_GAIN: f32 = 4.0;
 
+/// Bits of [`SharedState::played`] holding the frame count; the generation tag
+/// occupies the bits above. 40 bits is ~1.1e12 frames (over 30 years at 384 kHz).
+const FRAME_BITS: u32 = 40;
+const FRAME_MASK: u64 = (1 << FRAME_BITS) - 1;
+/// Width of the generation tag packed above the frame count.
+const TAG_MASK: u64 = (1 << (64 - FRAME_BITS)) - 1;
+
+/// The packed generation tag of `generation` (its low 24 bits).
+#[inline]
+fn tag_of(generation: u64) -> u64 {
+    generation & TAG_MASK
+}
+
+/// Whether tag `a` precedes tag `b` in the wrapping 24-bit generation order.
+#[inline]
+fn tag_older(a: u64, b: u64) -> bool {
+    a != b && (b.wrapping_sub(a) & TAG_MASK) <= TAG_MASK / 2
+}
+
 /// Clamp `gain` to `0.0..=MAX_GAIN`; `None` for `NaN`.
 #[inline]
 fn sanitize_gain(gain: f32) -> Option<f32> {
@@ -59,7 +78,13 @@ struct SharedState {
     /// the last [`OutputControl::flush`] or [`OutputControl::reset_played_frames`].
     /// Used to compute the audible playback position, immune to however deep
     /// the upstream queues are.
-    played_frames: AtomicU64,
+    ///
+    /// Packed as `generation tag (24 bits) << 40 | frames (40 bits)`. Every add
+    /// names the generation its audio was produced under and is applied by CAS
+    /// only against that tag, so a callback that read frames of an older
+    /// generation can never land them on a counter [`OutputControl::flush`]
+    /// already reset.
+    played: AtomicU64,
 }
 
 impl OutputControl {
@@ -68,7 +93,7 @@ impl OutputControl {
             shared: Arc::new(SharedState {
                 paused: AtomicBool::new(false),
                 flush_generation: AtomicU64::new(0),
-                played_frames: AtomicU64::new(0),
+                played: AtomicU64::new(0),
             }),
             gain_bits: AtomicU32::new(1.0f32.to_bits()),
         }
@@ -102,6 +127,11 @@ impl OutputControl {
 
     /// Bump the flush generation and reset the played-frame counter.
     ///
+    /// The counter restarts at 0 under the new generation. Frames a callback
+    /// attributes to the OLD generation after this point are ignored (see
+    /// [`Self::add_played_frames`]); frames it attributes to the new one are
+    /// kept even if they land before the reset itself completes.
+    ///
     /// Call this BEFORE issuing a seek, a user-initiated stop, or a
     /// user-initiated song change (next/previous/play N/clear-while-playing).
     /// Every backend drops queued and in-flight audio tagged with an older
@@ -109,7 +139,22 @@ impl OutputControl {
     /// generation.
     pub fn flush(&self) -> u64 {
         let g = self.shared.flush_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared.played_frames.store(0, Ordering::Release);
+        let tag = tag_of(g);
+        let played = &self.shared.played;
+        let mut cur = played.load(Ordering::Acquire);
+        // A callback already counting under the new generation has installed
+        // the tag itself; resetting would drop its (post-flush) frames.
+        while tag_older(cur >> FRAME_BITS, tag) {
+            match played.compare_exchange_weak(
+                cur,
+                tag << FRAME_BITS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         g
     }
 
@@ -131,14 +176,44 @@ impl OutputControl {
         }
     }
 
+    /// Frames played since the last [`Self::flush`] / [`Self::reset_played_frames`].
     #[inline]
     pub fn played_frames(&self) -> u64 {
-        self.shared.played_frames.load(Ordering::Acquire)
+        let cur = self.shared.played.load(Ordering::Acquire);
+        // A flush bumped the generation but has not reset the counter yet.
+        if tag_older(cur >> FRAME_BITS, tag_of(self.generation())) {
+            0
+        } else {
+            cur & FRAME_MASK
+        }
     }
 
+    /// Count `n` frames of audio produced under flush `generation` as played.
+    ///
+    /// Ignored when `generation` is older than the counter's (a flush has
+    /// happened since the audio was taken from its chunk), so a callback racing
+    /// [`Self::flush`] never leaks a stale frame into the fresh count. A newer
+    /// `generation` than the counter's (flush bumped, reset not yet applied)
+    /// restarts the counter at `n`. Lock-free and allocation-free.
     #[inline]
-    pub fn add_played_frames(&self, n: u64) {
-        self.shared.played_frames.fetch_add(n, Ordering::AcqRel);
+    pub fn add_played_frames(&self, generation: u64, n: u64) {
+        let tag = tag_of(generation);
+        let played = &self.shared.played;
+        let mut cur = played.load(Ordering::Acquire);
+        loop {
+            let cur_tag = cur >> FRAME_BITS;
+            let next = if cur_tag == tag {
+                (tag << FRAME_BITS) | ((cur & FRAME_MASK).wrapping_add(n) & FRAME_MASK)
+            } else if tag_older(cur_tag, tag) {
+                (tag << FRAME_BITS) | (n & FRAME_MASK)
+            } else {
+                return; // stale generation
+            };
+            match played.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Reset the played-frame counter WITHOUT bumping the flush generation.
@@ -149,7 +224,10 @@ impl OutputControl {
     /// do, audibly interrupting the transition).
     #[inline]
     pub fn reset_played_frames(&self) {
-        self.shared.played_frames.store(0, Ordering::Release);
+        let tag = tag_of(self.generation());
+        self.shared
+            .played
+            .store(tag << FRAME_BITS, Ordering::Release);
     }
 }
 
@@ -213,18 +291,93 @@ mod tests {
     #[test]
     fn flush_resets_played_frames() {
         let c = OutputControl::new();
-        c.add_played_frames(1_000);
+        c.add_played_frames(0, 1_000);
         assert_eq!(c.played_frames(), 1_000);
-        c.flush();
+        let g = c.flush();
         assert_eq!(c.played_frames(), 0);
+        c.add_played_frames(g, 3);
+        assert_eq!(c.played_frames(), 3);
     }
 
     #[test]
     fn played_frames_accumulate() {
         let c = OutputControl::new();
-        c.add_played_frames(10);
-        c.add_played_frames(5);
+        c.add_played_frames(0, 10);
+        c.add_played_frames(0, 5);
         assert_eq!(c.played_frames(), 15);
+    }
+
+    /// The off-by-one race: a callback that took a frame from an old-generation
+    /// chunk and adds it AFTER `flush()` must not count in the fresh total.
+    #[test]
+    fn stale_generation_add_after_flush_is_ignored() {
+        let c = OutputControl::new();
+        c.add_played_frames(0, 100);
+        let g = c.flush();
+        assert_eq!(g, 1);
+        c.add_played_frames(0, 1); // stale: chunk of generation 0
+        assert_eq!(c.played_frames(), 0, "stale frame must not count");
+        c.add_played_frames(g, 4);
+        c.add_played_frames(0, 1); // stale again, after fresh frames
+        assert_eq!(c.played_frames(), 4);
+    }
+
+    /// A new-generation frame landing between the generation bump and the
+    /// counter reset is kept, and `played_frames()` hides the old count in
+    /// that window.
+    #[test]
+    fn new_generation_add_survives_flush_window() {
+        let c = OutputControl::new();
+        c.add_played_frames(0, 100);
+        // Simulate the window: generation bumped, counter not yet reset.
+        c.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            c.played_frames(),
+            0,
+            "old count hidden once generation moved"
+        );
+        c.add_played_frames(1, 2);
+        assert_eq!(c.played_frames(), 2);
+    }
+
+    #[test]
+    fn generation_tag_wraps_without_confusing_order() {
+        let c = OutputControl::new();
+        let wrap = TAG_MASK + 1;
+        c.shared.flush_generation.store(wrap - 1, Ordering::Release);
+        c.reset_played_frames();
+        c.add_played_frames(wrap - 1, 7);
+        let g = c.flush(); // tag wraps to 0
+        assert_eq!(g, wrap);
+        c.add_played_frames(wrap - 1, 1); // stale across the wrap
+        assert_eq!(c.played_frames(), 0);
+        c.add_played_frames(g, 5);
+        assert_eq!(c.played_frames(), 5);
+    }
+
+    #[test]
+    fn concurrent_flush_never_counts_stale_frames() {
+        let c = Arc::new(OutputControl::new());
+        let flushes = 2_000u64;
+        let cb = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                // Mimics the callback: each frame is tagged with the generation
+                // of the chunk it came from, read once up front.
+                let mut g = c.generation();
+                while g < flushes {
+                    c.add_played_frames(g, 1);
+                    g = c.generation();
+                }
+            })
+        };
+        for _ in 0..flushes {
+            c.flush();
+        }
+        cb.join().unwrap();
+        // The callback only ever adds under the generation it observed, so
+        // once flushed past, nothing can remain.
+        assert_eq!(c.played_frames(), 0);
     }
 
     #[test]
@@ -232,7 +385,11 @@ mod tests {
         let c = OutputControl::new();
         c.flush();
         let gen_before = c.generation();
-        c.add_played_frames(42);
+        c.add_played_frames(gen_before, 42);
+        c.reset_played_frames();
+        assert_eq!(c.played_frames(), 0);
+        c.add_played_frames(gen_before, 1);
+        assert_eq!(c.played_frames(), 1);
         c.reset_played_frames();
         assert_eq!(c.played_frames(), 0);
         assert_eq!(
@@ -251,7 +408,7 @@ mod tests {
         assert!((child.gain() - 0.5).abs() < f32::EPSILON);
         master.set_paused(true);
         assert!(child.is_paused());
-        child.add_played_frames(7);
+        child.add_played_frames(0, 7);
         assert_eq!(master.played_frames(), 7);
         master.flush();
         assert_eq!(child.generation(), 1);
