@@ -12,7 +12,8 @@ use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
 use symphonia::core::codecs::audio::{
-    AudioCodecId, AudioDecoder, AudioDecoderOptions, BitOrder, ChannelDataLayout,
+    AudioCodecId, AudioCodecParameters, AudioDecoder, AudioDecoderOptions, BitOrder,
+    ChannelDataLayout,
 };
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::well_known::FORMAT_ID_OGG;
@@ -24,6 +25,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
 // DSD codec type (from Symphonia with DSD support)
+use symphonia::default::codecs::DsdDecoder;
 use symphonia::default::formats::CODEC_TYPE_DSD;
 
 pub use symphonia::core::formats::probe::Hint;
@@ -66,7 +68,7 @@ type TitleSource = Box<dyn Fn() -> Option<String> + Send>;
 /// Symphonia-based audio decoder
 pub struct SymphoniaDecoder {
     reader: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: PacketDecoder,
     track_id: u32,
     codec_id: AudioCodecId,
     sample_rate: u32,
@@ -108,6 +110,62 @@ pub struct SymphoniaDecoder {
     truncated: bool,
     /// Where the last successful seek actually landed, in seconds.
     landed_position: Option<f64>,
+    /// Timestamp of the next frame a DSD-to-PCM decoder emits while a seek skip is pending.
+    /// The decimator holds its output back by the filter delay (compensated by dropping the
+    /// first frames after a reset), so a packet's frames do not start at its `pts` but follow
+    /// on from the previous packet's: they are counted from the position the seek landed on.
+    dsd_cursor: Timestamp,
+    /// The DSD-to-PCM decoder already output the frames its filters held back.
+    tail_flushed: bool,
+}
+
+/// The packet decoder. DSD-to-PCM is kept concrete: at the end of the stream the decimator
+/// still holds the last frames, which only [`DsdDecoder::flush`] releases.
+enum PacketDecoder {
+    Generic(Box<dyn AudioDecoder>),
+    DsdPcm(Box<DsdDecoder>),
+}
+
+impl PacketDecoder {
+    fn new(
+        params: &AudioCodecParameters,
+        gapless: bool,
+        dsd_pcm: bool,
+    ) -> std::result::Result<Self, SymphoniaError> {
+        let options = decoder_options(gapless);
+        if dsd_pcm {
+            return Ok(Self::DsdPcm(Box::new(DsdDecoder::try_new(
+                params, &options,
+            )?)));
+        }
+        symphonia::default::get_codecs()
+            .make_audio_decoder(params, &options)
+            .map(Self::Generic)
+    }
+
+    fn decode(
+        &mut self,
+        packet: &Packet,
+    ) -> std::result::Result<GenericAudioBufferRef<'_>, SymphoniaError> {
+        match self {
+            Self::Generic(d) => d.decode(packet),
+            Self::DsdPcm(d) => d.decode(packet),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Generic(d) => d.reset(),
+            Self::DsdPcm(d) => d.reset(),
+        }
+    }
+
+    fn sample_rate(&self) -> Option<u32> {
+        match self {
+            Self::Generic(d) => d.codec_params().sample_rate,
+            Self::DsdPcm(d) => d.codec_params().sample_rate,
+        }
+    }
 }
 
 impl SymphoniaDecoder {
@@ -243,8 +301,7 @@ impl SymphoniaDecoder {
 
         // Create decoder in pass-through mode (no PCM conversion).
         // PCM conversion can be enabled later if needed.
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(audio, &decoder_options(gapless))
+        let decoder = PacketDecoder::new(audio, gapless, false)
             .map_err(|e| Error::from_symphonia_context("Failed to create decoder", e))?;
 
         // The decoder may report a different output rate than the container (e.g. explicitly
@@ -253,7 +310,7 @@ impl SymphoniaDecoder {
         let sample_rate = if codec_id == CODEC_TYPE_DSD {
             sample_rate
         } else {
-            decoder.codec_params().sample_rate.unwrap_or(sample_rate)
+            decoder.sample_rate().unwrap_or(sample_rate)
         };
 
         let mut decoder = Self {
@@ -281,6 +338,8 @@ impl SymphoniaDecoder {
             reset_epoch: 0,
             truncated: false,
             landed_position: None,
+            dsd_cursor: Timestamp::new(0),
+            tail_flushed: false,
         };
 
         // Some containers don't declare the channel count in the codec
@@ -329,7 +388,8 @@ impl SymphoniaDecoder {
             let raw_dsd = self.is_raw_dsd();
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
-                Err(SymphoniaError::DecodeError(_)) => continue,
+                // Same policy as `read`: a corrupt packet costs only that packet.
+                Err(SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)) => continue,
                 Err(e) => {
                     return Err(Error::from_symphonia_context("Failed to decode packet", e));
                 }
@@ -414,14 +474,12 @@ impl SymphoniaDecoder {
         );
 
         // Create new decoder with PCM conversion
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params_with_pcm, &decoder_options(self.gapless))
+        let decoder = PacketDecoder::new(&params_with_pcm, self.gapless, true)
             .map_err(|e| Error::from_symphonia_context("Failed to create PCM decoder", e))?;
 
         // Get actual output sample rate from decoder
         let actual_sample_rate = decoder
-            .codec_params()
-            .sample_rate
+            .sample_rate()
             .ok_or_else(|| Error::other("Decoder sample rate not available"))?;
 
         // Replace the decoder; whatever the old one buffered or still owed a seek is stale.
@@ -435,6 +493,7 @@ impl SymphoniaDecoder {
         self.sample_pos = 0;
         self.seek_skip = None;
         self.pending_format = None;
+        self.tail_flushed = false;
 
         Ok(())
     }
@@ -550,7 +609,13 @@ impl SymphoniaDecoder {
             // Read the next packet.
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => break, // End of stream.
+                Ok(None) => {
+                    // End of stream; DSD-to-PCM first releases the frames its filters hold.
+                    if self.flush_pcm_tail() {
+                        continue;
+                    }
+                    break;
+                }
                 Err(SymphoniaError::ResetRequired) => {
                     // A new link of a chained stream (or a changed stream): the track list
                     // must be re-read and the decoder re-created.
@@ -629,7 +694,7 @@ impl SymphoniaDecoder {
             // After a seek, drop the frames in front of the requested position: the demuxer
             // only lands on a packet at or before it (Matroska MP3/AAC/Vorbis even start a
             // seek pre-roll earlier).
-            let skip_frames = self.seek_skip_frames(&packet, frames, rate);
+            let skip_frames = self.seek_skip_frames(Some(&packet), frames, rate);
             self.sample_pos = (skip_frames * channel_count).min(self.sample_buf.len());
 
             // The decoder's real output format can differ from what the container declared (the
@@ -736,6 +801,10 @@ impl SymphoniaDecoder {
         self.pending_format = None;
         self.ended = seeked.is_none();
         self.truncated = false;
+        self.tail_flushed = false;
+        if let Some(s) = seeked {
+            self.dsd_cursor = s.actual_ts;
+        }
 
         self.landed_position = seeked.and_then(|s| {
             self.time_base?
@@ -749,22 +818,56 @@ impl SymphoniaDecoder {
         });
     }
 
-    /// Number of leading frames of the just-decoded `packet` to discard to honour a pending
+    /// Number of leading frames of the just-decoded `packet` (`None`: the frames the DSD
+    /// decimator flushed at the end of the stream) to discard to honour a pending
     /// sample-accurate seek, updating (and eventually clearing) the seek state.
-    fn seek_skip_frames(&mut self, packet: &Packet, frames: usize, rate: u32) -> usize {
+    fn seek_skip_frames(&mut self, packet: Option<&Packet>, frames: usize, rate: u32) -> usize {
         let Some(tb) = self.time_base else {
             self.seek_skip = None;
             return 0;
         };
+        let dsd_pcm = matches!(self.decoder, PacketDecoder::DsdPcm(_));
         let Some(skip) = self.seek_skip.as_mut() else {
             return 0;
         };
-        let valid_start = valid_start(packet.pts, packet.trim_start, self.gapless, tb, rate);
-        let (n, done) = skip.advance(valid_start, frames, tb, rate);
+        let start = match packet {
+            _ if dsd_pcm => self.dsd_cursor,
+            Some(packet) => valid_start(packet.pts, packet.trim_start, self.gapless, tb, rate),
+            None => {
+                self.seek_skip = None;
+                return 0;
+            }
+        };
+        let (n, done) = skip.advance(start, frames, tb, rate);
         if done {
             self.seek_skip = None;
+        } else if dsd_pcm {
+            let ticks = Duration::new(frames_to_ticks(frames as u64, tb, rate));
+            self.dsd_cursor = self.dsd_cursor.saturating_add(ticks);
         }
         n
+    }
+
+    /// At the end of a DSD-to-PCM stream, buffer the frames the decimator's delay held back so
+    /// that the PCM is as long as the DSD. `true` if there are such frames.
+    fn flush_pcm_tail(&mut self) -> bool {
+        let PacketDecoder::DsdPcm(decoder) = &mut self.decoder else {
+            return false;
+        };
+        if self.tail_flushed {
+            return false;
+        }
+        self.tail_flushed = true;
+        let Ok(Some(tail)) = decoder.flush() else {
+            return false;
+        };
+        let frames = tail.frames();
+        let rate = tail.spec().rate();
+        let channels = tail.spec().channels().count();
+        tail.copy_to_vec_interleaved(&mut self.sample_buf);
+        let skip = self.seek_skip_frames(None, frames, rate);
+        self.sample_pos = (skip * channels).min(self.sample_buf.len());
+        true
     }
 
     /// Re-read the track list after the demuxer returned `ResetRequired` (a new link of a
@@ -793,16 +896,14 @@ impl SymphoniaDecoder {
             // Keep converting at the rate that was asked for (not the one the decoder settled on).
             params.extra_data = Some(rate.to_le_bytes().to_vec().into_boxed_slice());
         }
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &decoder_options(self.gapless))?;
+        let decoder = PacketDecoder::new(&params, self.gapless, pcm_rate.is_some())?;
 
         // Pass-through DSD keeps the container (DSD) rate, which DoP needs.
         let new_rate = if pcm_rate.is_none() && is_dsd {
             audio.sample_rate.unwrap_or(self.sample_rate)
         } else {
             decoder
-                .codec_params()
-                .sample_rate
+                .sample_rate()
                 .or(audio.sample_rate)
                 .unwrap_or(self.sample_rate)
         };
@@ -839,6 +940,7 @@ impl SymphoniaDecoder {
         self.sample_pos = 0;
         self.seek_skip = None;
         self.pending_format = None;
+        self.tail_flushed = false;
         self.current_bitrate = None;
         self.reset_epoch = self.reset_epoch.wrapping_add(1);
         Ok(())
@@ -1980,5 +2082,554 @@ mod seek_tests {
         mi.with_duration(Duration::new(48_000));
         assert!(chain_duration_secs(FORMAT_ID_OGG, &mi).is_none());
         assert!(chain_duration_secs(FORMAT_ID_OGG, &MediaInfo::new()).is_none());
+    }
+}
+
+/// Decoder tests on real encoded streams and in-memory DSD files.
+///
+/// Fixtures in `tests/fixtures` (all tiny, regenerate with the commands below):
+/// - `chained_vorbis.ogg`: link 1 is 1 s of 440 Hz, 44.1 kHz stereo, link 2 is 1 s of 880 Hz,
+///   22.05 kHz mono, concatenated byte for byte:
+///   `ffmpeg -f lavfi -i sine=f=440:d=1:r=44100 -ac 2 -c:a libvorbis -q:a 0 a.ogg`
+///   `ffmpeg -f lavfi -i sine=f=880:d=1:r=22050 -ac 1 -c:a libvorbis -q:a 0 b.ogg`
+///   `cat a.ogg b.ogg > chained_vorbis.ogg`
+/// - `he_aac_v1_stereo.adts`: implicitly signalled HE-AAC v1 (22.05 kHz core, 44.1 kHz output),
+///   Symphonia's own `he_aac_v1_stereo.aac` test stream. No local ffmpeg build has an HE-AAC
+///   encoder (`aac` only knows LC, there is no libfdk_aac / libaacplus / faac).
+/// - `he_aac_trim_implicit.m4a`: the same stream remuxed with an edit list that trims the first
+///   2051 output frames (`ffmpeg -itsoffset -0.0465 -i he_aac_v1_stereo.adts -c copy -f mp4`).
+/// - `he_aac_trim_explicit.m4a`: that file with its AudioSpecificConfig rewritten from `13 90`
+///   (AAC-LC 22.05 kHz stereo) to `2B 92 08 00` (explicit SBR: AOT 5, 22.05 kHz, stereo,
+///   44.1 kHz extension rate, core AOT 2) and the enclosing box/descriptor sizes grown by 2.
+/// - `aac_lc_mono.aac`: `ffmpeg -f lavfi -i sine=f=440:d=0.5:r=44100 -ac 1 -c:a aac -b:a 32k`.
+///
+/// No local tool writes DSF/DFF (ffmpeg only has a DSF demuxer), so those files are built in
+/// the tests from a sigma-delta modulated sine.
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn open_fixture(name: &str, gapless: bool) -> SymphoniaDecoder {
+        SymphoniaDecoder::open(&fixture(name), DecoderOptions { gapless }).unwrap()
+    }
+
+    fn read_all(d: &mut SymphoniaDecoder) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut buf = vec![0.0f32; 1000];
+        loop {
+            let n = d.read(&mut buf).unwrap();
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    // ---- chained Ogg ----------------------------------------------------------------------
+
+    #[test]
+    fn chained_ogg_is_read_across_the_link_boundary_without_mixing_formats() {
+        let mut d = open_fixture("chained_vorbis.ogg", true);
+        assert_eq!((d.sample_rate(), d.channels()), (44_100, 2));
+        assert!((d.duration().unwrap() - 2.0).abs() < 0.01);
+
+        // (rate, channels) -> samples, in the order the formats appear.
+        let mut formats: Vec<((u32, u8), usize)> = Vec::new();
+        let mut buf = vec![0.0f32; 1000];
+        loop {
+            let n = d.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            // After a call every sample it returned is in the current format.
+            let f = d.format();
+            let key = (f.sample_rate, f.channels);
+            match formats.last_mut() {
+                Some((k, total)) if *k == key => *total += n,
+                _ => formats.push((key, n)),
+            }
+        }
+        assert_eq!(formats.len(), 2, "{formats:?}");
+        assert_eq!(formats[0], ((44_100, 2), 2 * 44_100));
+        assert_eq!(formats[1], ((22_050, 1), 22_050));
+        assert_eq!(d.format_generation(), 1);
+    }
+
+    #[test]
+    fn seek_into_the_second_link_of_a_chained_ogg_is_sample_accurate() {
+        let mut full = open_fixture("chained_vorbis.ogg", true);
+        let all = read_all(&mut full);
+        let link2 = &all[2 * 44_100..];
+        assert_eq!(link2.len(), 22_050);
+
+        for (t, frame) in [(1.0, 0usize), (1.25, 5512), (1.5, 11_025), (1.9, 19_845)] {
+            let mut d = open_fixture("chained_vorbis.ogg", true);
+            d.seek(t).unwrap();
+            // The reset that brings the second link in is a format change.
+            assert_eq!(d.format_generation(), 1, "t={t}");
+            assert_eq!((d.sample_rate(), d.channels()), (22_050, 1), "t={t}");
+            let rest = read_all(&mut d);
+            assert_eq!(rest.len(), link2.len() - frame, "t={t}");
+            assert_eq!(d.format_generation(), 1, "t={t}");
+            // A Vorbis decoder restarted at a page needs one overlapped block to settle.
+            let skip = 2048.min(rest.len());
+            let diff = max_diff(&rest[skip..], &link2[frame + skip..]);
+            assert!(diff < 0.01, "t={t}: diff {diff}");
+        }
+
+        // And back into the first link.
+        let mut d = open_fixture("chained_vorbis.ogg", true);
+        d.seek(1.5).unwrap();
+        assert_eq!(read_all(&mut d).len(), 11_025);
+        d.seek(0.5).unwrap();
+        assert_eq!(d.format_generation(), 2);
+        assert_eq!((d.sample_rate(), d.channels()), (44_100, 2));
+        // Link 1 from 0.5 s on (stereo), then all of link 2 (mono).
+        assert_eq!(read_all(&mut d).len(), 2 * 22_050 + 22_050);
+        assert_eq!(d.format_generation(), 3);
+    }
+
+    // ---- HE-AAC ---------------------------------------------------------------------------
+
+    /// `(file, frames the file decodes to with gapless on, frames trimmed from the front)`.
+    const HE_AAC: [(&str, usize, usize); 3] = [
+        ("he_aac_v1_stereo.adts", 49_152, 0),
+        ("he_aac_trim_implicit.m4a", 47_101, 2051),
+        ("he_aac_trim_explicit.m4a", 47_101, 2051),
+    ];
+
+    #[test]
+    fn he_aac_reports_the_sbr_output_rate_and_a_gapless_frame_count() {
+        for (name, frames, trimmed) in HE_AAC {
+            let mut d = open_fixture(name, true);
+            // Primed at open: no format change is announced later.
+            assert_eq!((d.sample_rate(), d.channels()), (44_100, 2), "{name}");
+            let duration = d.duration().unwrap();
+            assert_eq!((duration * 44_100.0).round() as usize, frames, "{name}");
+            assert_eq!(read_all(&mut d).len(), 2 * frames, "{name}");
+            assert_eq!(d.format_generation(), 0, "{name}");
+
+            let mut d = open_fixture(name, false);
+            assert_eq!(read_all(&mut d).len(), 2 * (frames + trimmed), "{name}");
+        }
+    }
+
+    #[test]
+    fn he_aac_seek_lands_on_the_exact_frame() {
+        for (name, frames, _) in HE_AAC {
+            let all = read_all(&mut open_fixture(name, true));
+            for gapless in [true, false] {
+                for t in [0.0, 0.1, 0.3, 0.5, 1.0] {
+                    let target = (t * 44_100.0f64).round() as usize;
+                    let mut d = open_fixture(name, gapless);
+                    d.seek(t).unwrap();
+                    let rest = read_all(&mut d);
+                    assert_eq!(
+                        rest.len(),
+                        2 * (frames - target),
+                        "{name} gapless={gapless} t={t}"
+                    );
+                    if gapless {
+                        // SBR needs a few frames to converge after a cold start.
+                        let skip = (2 * 4096).min(rest.len());
+                        let diff = max_diff(&rest[skip..], &all[2 * target + skip..]);
+                        assert!(diff < 0.02, "{name} t={t}: diff {diff}");
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- corrupt packets ------------------------------------------------------------------
+
+    /// Start offsets of the ADTS frames of `bytes`.
+    fn adts_frames(bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut frames = Vec::new();
+        let mut pos = 0;
+        while pos + 7 <= bytes.len() {
+            let len = (usize::from(bytes[pos + 3] & 3) << 11)
+                | (usize::from(bytes[pos + 4]) << 3)
+                | usize::from(bytes[pos + 5] >> 5);
+            frames.push((pos, len));
+            pos += len;
+        }
+        frames
+    }
+
+    fn decode_adts(bytes: Vec<u8>) -> (SymphoniaDecoder, usize) {
+        let mut d = SymphoniaDecoder::open_stream(
+            std::io::Cursor::new(bytes),
+            Some("aac"),
+            None,
+            DecoderOptions::default(),
+        )
+        .unwrap();
+        let frames = read_all(&mut d).len();
+        (d, frames)
+    }
+
+    #[test]
+    fn a_corrupt_packet_costs_only_that_packet() {
+        let clean = std::fs::read(fixture("aac_lc_mono.aac")).unwrap();
+        let frames = adts_frames(&clean);
+        assert!(frames.len() > 12);
+        let (_, total) = decode_adts(clean.clone());
+        assert_eq!(total, 1024 * frames.len());
+
+        // The first frame is decoded while opening (output format priming), a later one in
+        // `read`.
+        for index in [0, frames.len() / 2] {
+            let (pos, len) = frames[index];
+            // All-zero is rejected as invalid data, 0xAA runs the bit reader dry.
+            for fill in [0x00u8, 0xAA] {
+                let mut bytes = clean.clone();
+                bytes[pos + 7..pos + len].fill(fill);
+                let (d, got) = decode_adts(bytes);
+                assert!(!d.truncated());
+                assert_eq!(
+                    got,
+                    1024 * (frames.len() - 1),
+                    "frame {index} fill {fill:#x}"
+                );
+            }
+        }
+    }
+
+    // ---- DSD ------------------------------------------------------------------------------
+
+    const DSD_RATE: u32 = 2_822_400;
+    /// 0.2 s of DSD64: 564 480 samples (70 560 bytes) per channel, 8820 PCM frames at 44.1 kHz.
+    const DSD_SAMPLES: usize = 564_480;
+    const DSD_BLOCK: usize = 4096;
+    const PCM_FRAMES: usize = DSD_SAMPLES / 64;
+    /// (frequency, amplitude) of each channel.
+    const DSD_TONES: [(f64, f64); 2] = [(1000.0, 0.5), (2000.0, 0.25)];
+
+    /// Second-order sigma-delta modulation of a sine into packed DSD bytes.
+    fn dsd_channel(freq: f64, amp: f64, msb_first: bool) -> Vec<u8> {
+        let (mut i1, mut i2) = (0.0f64, 0.0f64);
+        let mut bytes = vec![0u8; DSD_SAMPLES / 8];
+        for n in 0..DSD_SAMPLES {
+            let x = amp * (2.0 * PI * freq * n as f64 / f64::from(DSD_RATE)).sin();
+            let y = if i2 >= 0.0 { 1.0 } else { -1.0 };
+            i1 += x - y;
+            i2 += i1 - y;
+            if y > 0.0 {
+                let bit = if msb_first { 7 - n % 8 } else { n % 8 };
+                bytes[n / 8] |= 1 << bit;
+            }
+        }
+        bytes
+    }
+
+    /// PCM frame `k` of channel `ch` of the DSD test signal.
+    fn dsd_model(ch: usize, k: usize) -> f32 {
+        let (freq, amp) = DSD_TONES[ch];
+        (amp * (2.0 * PI * freq * k as f64 / 44_100.0).sin()) as f32
+    }
+
+    /// Largest deviation of the stereo PCM `out`, whose first frame is frame `first` of the
+    /// stream, from the model, over its frames `from..to`.
+    fn model_error(out: &[f32], first: usize, from: usize, to: usize) -> f32 {
+        (from..to)
+            .flat_map(|i| (0..2).map(move |ch| (i, ch)))
+            .map(|(i, ch)| (out[2 * i + ch] - dsd_model(ch, first + i)).abs())
+            .fold(0.0, f32::max)
+    }
+
+    struct DsdFile {
+        bytes: Vec<u8>,
+        channels: [Vec<u8>; 2],
+        ext: &'static str,
+    }
+
+    /// DSF: block-planar, least significant bit first.
+    fn dsf() -> DsdFile {
+        let channels = DSD_TONES.map(|(f, a)| dsd_channel(f, a, false));
+        let mut data = Vec::new();
+        for block in channels[0]
+            .chunks(DSD_BLOCK)
+            .zip(channels[1].chunks(DSD_BLOCK))
+        {
+            for plane in [block.0, block.1] {
+                data.extend_from_slice(plane);
+                data.resize(data.len().next_multiple_of(DSD_BLOCK), 0);
+            }
+        }
+        let mut v = Vec::new();
+        v.extend_from_slice(b"DSD ");
+        v.extend_from_slice(&28u64.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&52u64.to_le_bytes());
+        for field in [1u32, 0, 2, 2, DSD_RATE, 1] {
+            v.extend_from_slice(&field.to_le_bytes());
+        }
+        v.extend_from_slice(&(DSD_SAMPLES as u64).to_le_bytes());
+        v.extend_from_slice(&(DSD_BLOCK as u32).to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data.len() as u64 + 12).to_le_bytes());
+        v.extend_from_slice(&data);
+        DsdFile {
+            bytes: v,
+            channels,
+            ext: "dsf",
+        }
+    }
+
+    /// DSDIFF: byte-interleaved, most significant bit first.
+    fn dff() -> DsdFile {
+        fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = id.to_vec();
+            v.extend_from_slice(&(body.len() as u64).to_be_bytes());
+            v.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                v.push(0);
+            }
+            v
+        }
+        let channels = DSD_TONES.map(|(f, a)| dsd_channel(f, a, true));
+        let data: Vec<u8> = channels[0]
+            .iter()
+            .zip(&channels[1])
+            .flat_map(|(l, r)| [*l, *r])
+            .collect();
+        let mut prop = b"SND ".to_vec();
+        prop.extend(chunk(b"FS  ", &DSD_RATE.to_be_bytes()));
+        prop.extend(chunk(
+            b"CHNL",
+            &[&2u16.to_be_bytes()[..], b"SLFTSRGT"].concat(),
+        ));
+        prop.extend(chunk(b"CMPR", b"DSD \0\0"));
+        let mut v = b"FRM8".to_vec();
+        v.extend_from_slice(&0u64.to_be_bytes());
+        v.extend_from_slice(b"DSD ");
+        v.extend(chunk(b"FVER", &0x0100_0000u32.to_be_bytes()));
+        v.extend(chunk(b"PROP", &prop));
+        v.extend(chunk(b"DSD ", &data));
+        let total = v.len() as u64 - 12;
+        v[4..12].copy_from_slice(&total.to_be_bytes());
+        DsdFile {
+            bytes: v,
+            channels,
+            ext: "dff",
+        }
+    }
+
+    fn open_dsd(file: &DsdFile) -> SymphoniaDecoder {
+        SymphoniaDecoder::open_reader(
+            std::io::Cursor::new(file.bytes.clone()),
+            Some(file.bytes.len() as u64),
+            Some(file.ext),
+            DecoderOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn open_pcm(file: &DsdFile) -> SymphoniaDecoder {
+        let mut d = open_dsd(file);
+        d.enable_pcm_conversion(44_100).unwrap();
+        d
+    }
+
+    /// Every raw packet of `d`, split into its two channels.
+    fn raw_channels(d: &mut SymphoniaDecoder, planar: bool) -> [Vec<u8>; 2] {
+        let mut out = [Vec::new(), Vec::new()];
+        let mut buf = Vec::new();
+        while d.read_dsd_raw(&mut buf).unwrap() > 0 {
+            if planar {
+                let (l, r) = buf.split_at(buf.len() / 2);
+                out[0].extend_from_slice(l);
+                out[1].extend_from_slice(r);
+            } else {
+                for pair in buf.chunks(2) {
+                    out[0].push(pair[0]);
+                    out[1].push(pair[1]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn raw_dsd_is_passed_through_untouched() {
+        for (file, planar) in [(dsf(), true), (dff(), false)] {
+            let mut d = open_dsd(&file);
+            assert!(d.is_dsd());
+            assert_eq!(
+                (d.sample_rate(), d.channels()),
+                (DSD_RATE, 2),
+                "{}",
+                file.ext
+            );
+            assert_eq!(
+                d.bit_order(),
+                Some(if planar {
+                    BitOrder::LsbFirst
+                } else {
+                    BitOrder::MsbFirst
+                })
+            );
+            assert!((d.duration().unwrap() - 0.2).abs() < 1e-9);
+            let raw = raw_channels(&mut d, planar);
+            assert_eq!(raw, file.channels, "{}", file.ext);
+            // The end stays the end.
+            let mut buf = Vec::new();
+            assert_eq!(d.read_dsd_raw(&mut buf).unwrap(), 0);
+            assert!(buf.is_empty());
+            assert!(!d.truncated());
+        }
+    }
+
+    #[test]
+    fn pcm_conversion_is_aligned_and_complete() {
+        for file in [dsf(), dff()] {
+            let mut d = open_pcm(&file);
+            assert_eq!((d.sample_rate(), d.channels()), (44_100, 2));
+            let out = read_all(&mut d);
+            // Frame k is the audio at DSD sample 64 k, and the last frames the filters hold back
+            // are delivered at the end.
+            assert_eq!(out.len(), 2 * PCM_FRAMES, "{}", file.ext);
+            let err = model_error(&out, 0, 200, PCM_FRAMES - 200);
+            assert!(err < 0.06, "{}: {err}", file.ext);
+        }
+    }
+
+    #[test]
+    fn enabling_pcm_conversion_drops_everything_of_the_raw_decoder() {
+        for file in [dsf(), dff()] {
+            let mut d = open_dsd(&file);
+            // Leave a rest of the first packet in the sample buffer.
+            let mut few = [0.0f32; 5];
+            assert_eq!(d.read(&mut few).unwrap(), 5);
+            d.enable_pcm_conversion(44_100).unwrap();
+            assert_eq!((d.sample_rate(), d.channels()), (44_100, 2));
+            assert!(d.read_dsd_raw(&mut Vec::new()).is_err());
+            let out = read_all(&mut d);
+            // Only whole packets after the first one: no stale buffer in front.
+            let first_packet = out.len() / 2;
+            let skipped = PCM_FRAMES - first_packet;
+            assert!(
+                skipped > 0 && skipped.is_multiple_of(8),
+                "{} skipped {skipped}",
+                file.ext
+            );
+            let err = model_error(&out, skipped, 200, first_packet - 200);
+            assert!(err < 0.06, "{}: {err}", file.ext);
+
+            // Repeating the call keeps the filter state; another rate starts afresh.
+            let mut d = open_pcm(&file);
+            let mut head = vec![0.0f32; 2 * 1000];
+            assert_eq!(d.read(&mut head).unwrap(), 2000);
+            d.enable_pcm_conversion(44_100).unwrap();
+            let mut all = head;
+            all.extend(read_all(&mut d));
+            assert_eq!(all.len(), 2 * PCM_FRAMES);
+            assert!(model_error(&all, 0, 200, PCM_FRAMES - 200) < 0.06);
+
+            d.enable_pcm_conversion(88_200).unwrap();
+            assert_eq!(d.sample_rate(), 88_200);
+            d.seek(0.0).unwrap();
+            assert_eq!(read_all(&mut d).len(), 2 * 2 * PCM_FRAMES);
+        }
+    }
+
+    #[test]
+    fn seeking_to_or_past_the_end_of_dsd_ends_the_stream() {
+        for file in [dsf(), dff()] {
+            for t in [0.2, 0.2 + 1e-9, 30.0] {
+                let mut raw = open_dsd(&file);
+                raw.seek(0.1).unwrap();
+                assert!(raw.landed_position().is_some());
+                raw.seek(t).unwrap();
+                assert_eq!(raw.landed_position(), None, "{} t={t}", file.ext);
+                let mut buf = Vec::new();
+                assert_eq!(raw.read_dsd_raw(&mut buf).unwrap(), 0);
+
+                let mut pcm = open_pcm(&file);
+                pcm.seek(t).unwrap();
+                assert_eq!(read_all(&mut pcm).len(), 0);
+                // A later seek revives the stream.
+                pcm.seek(0.1).unwrap();
+                assert_eq!(read_all(&mut pcm).len(), 2 * PCM_FRAMES / 2);
+            }
+        }
+    }
+
+    #[test]
+    fn landed_position_is_the_packet_start_for_raw_and_pcm_starts_exactly() {
+        let t = 0.0501;
+        let target_ts = (t * f64::from(DSD_RATE)).round() as usize;
+        for (file, planar) in [(dsf(), true), (dff(), false)] {
+            let mut raw = open_dsd(&file);
+            assert_eq!(raw.landed_position(), None);
+            raw.seek(t).unwrap();
+            let landed = raw.landed_position().unwrap();
+            let landed_ts = (landed * f64::from(DSD_RATE)).round() as usize;
+            assert!(landed_ts <= target_ts, "{}", file.ext);
+            assert!(landed_ts.is_multiple_of(8));
+            if planar {
+                // DSF seeks to the start of the block group.
+                assert_eq!(landed_ts, target_ts / (8 * DSD_BLOCK) * 8 * DSD_BLOCK);
+            }
+            // The first raw packet starts at the landed position.
+            let rest = raw_channels(&mut raw, planar);
+            assert_eq!(rest[0], file.channels[0][landed_ts / 8..], "{}", file.ext);
+            assert_eq!(rest[1], file.channels[1][landed_ts / 8..], "{}", file.ext);
+        }
+    }
+
+    /// After a seek the PCM starts exactly at the requested frame, wherever in a packet that is:
+    /// in particular within the last frames of one, where the frames the decimator holds back
+    /// (its filter delay) spill into the next packet.
+    #[test]
+    fn dsd_pcm_seek_is_sample_accurate_at_every_offset_in_a_packet() {
+        let block_frames = DSD_BLOCK * 8 / 64;
+        for file in [dsf(), dff()] {
+            for k in [
+                0,
+                3,
+                300,
+                block_frames - 60,
+                block_frames - 43,
+                block_frames - 42,
+                block_frames - 12,
+                block_frames,
+                5 * block_frames + 500,
+                PCM_FRAMES - 100,
+                PCM_FRAMES - 1,
+            ] {
+                let mut d = open_pcm(&file);
+                // The time stamp rounds to the nearest DSD sample: a 64th of a frame.
+                d.seek(k as f64 / 44_100.0).unwrap();
+                let out = read_all(&mut d);
+                assert_eq!(out.len(), 2 * (PCM_FRAMES - k), "{} k={k}", file.ext);
+                // Compare after the filters have settled from their cold start.
+                let settled = (200).min(PCM_FRAMES - k);
+                let to = PCM_FRAMES - k;
+                if to > settled + 8 {
+                    let err =
+                        model_error(&out, k, settled, to.min(PCM_FRAMES - 150 - k).max(settled));
+                    assert!(err < 0.06, "{} k={k}: {err}", file.ext);
+                }
+            }
+        }
     }
 }
