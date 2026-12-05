@@ -102,6 +102,34 @@ struct DopSilence<T> {
     from_word: fn(i32) -> T,
 }
 
+/// Click-free pause state of a [`SampleBuffer`]: a gain that ramps to 0 on
+/// pause and back to 1 on resume, one step per FRAME so all channels share it.
+struct PauseFade<T> {
+    /// Ramp position in frames, `0..=frames`; the gain is `pos / frames`, so
+    /// both ends are exactly silent / unity with no float drift.
+    pos: u32,
+    /// Frames in a full 0..1 swing ([`RAMP_MS`]).
+    frames: u32,
+    scale: fn(T, f32) -> T,
+}
+
+impl<T> PauseFade<T> {
+    #[inline]
+    fn gain(&self) -> f32 {
+        self.pos as f32 / self.frames as f32
+    }
+
+    /// Advance one frame toward silence (`down`) or unity.
+    #[inline]
+    fn step(&mut self, down: bool) {
+        self.pos = if down {
+            self.pos.saturating_sub(1)
+        } else {
+            (self.pos + 1).min(self.frames)
+        };
+    }
+}
+
 /// A bounded sample buffer fed from a `SyncSender`/`Receiver` channel,
 /// pause- and flush-generation-aware via a shared [`OutputControl`].
 ///
@@ -111,19 +139,25 @@ struct DopSilence<T> {
 /// * **Pause**: while `control.is_paused()`, [`Self::next_sample`] returns
 ///   silence WITHOUT touching the current buffer position or draining the
 ///   channel — so resume continues exactly where audio stopped, matching MPD.
-///   The cut to silence (and back) is immediate: this type does NOT ramp,
-///   so a pause or resume mid-waveform can click. Callers that need a
-///   click-free pause should fade in the f32 domain (see [`GainRamp`]) before
-///   handing samples to the buffer. A DoP stream cannot be faded at all
-///   (the DSD bits must stay exact), see [`SampleBuffer::with_dop_silence`].
+///   By default the cut to silence (and back) is immediate, so a pause or
+///   resume mid-waveform can click. An `f32` buffer built with
+///   [`SampleBuffer::with_pause_fade`] instead ramps linearly to zero over
+///   [`RAMP_MS`] on pause and back up on resume. The fade-out keeps CONSUMING
+///   real samples (they are audible, so they advance the position and count in
+///   `played_frames`); the hold-position guarantee applies from the moment the
+///   ramp reaches zero, and resume continues from there. Integer and DoP
+///   streams are never faded (quantised / DSD bits must stay exact): they keep
+///   the immediate cut, see [`SampleBuffer::with_dop_silence`].
 /// * **Flush**: every sample compares the in-hand buffer's generation (and
 ///   any freshly-received chunk's generation) against `control.generation()`;
 ///   a buffer older than the live generation is dropped instantly (not played
 ///   to its end) and stale queued chunks are skipped without stalling.
 /// * **Accounting**: every real (non-silence, non-paused) sample advances a
 ///   frame counter; once a full frame (all channels) has been emitted,
-///   `control.played_frames()` is incremented — the basis for audible-elapsed
-///   reporting.
+///   `control.played_frames()` is incremented under the generation of the chunk
+///   the frame came from — so a frame of audio flushed away concurrently can
+///   never count towards the new generation. This is the basis for
+///   audible-elapsed reporting.
 /// * **Real-time safety**: spent chunk `Vec`s are never freed on the audio
 ///   thread when a recycler is attached ([`Self::with_recycler`]); without
 ///   one they are dropped (freed) in [`Self::next_sample`].
@@ -137,6 +171,7 @@ pub struct SampleBuffer<T> {
     frame_phase: usize,
     recycle: Option<SyncSender<Vec<T>>>,
     dop: Option<DopSilence<T>>,
+    fade: Option<PauseFade<T>>,
 }
 
 impl<T: Default + Copy> SampleBuffer<T> {
@@ -154,6 +189,7 @@ impl<T: Default + Copy> SampleBuffer<T> {
             frame_phase: 0,
             recycle: None,
             dop: None,
+            fade: None,
         }
     }
 
@@ -230,28 +266,11 @@ impl<T: Default + Copy> SampleBuffer<T> {
             self.frame_phase = 0;
         }
 
-        if self.control.is_paused() {
-            // Hold position: a CURRENT-generation buffer is left exactly
-            // where it is (not advanced, not re-queued) so resume continues
-            // from this same sample. Stale-generation chunks still sitting
-            // in the channel are actively drained and discarded (bounded by
-            // the channel's capacity, non-blocking) so a flush frees the
-            // pipeline even without a resume in between — see above.
-            while self.pos >= self.buffer.len() {
-                match self.rx.try_recv() {
-                    Ok(chunk) if chunk.generation < generation => self.recycle(chunk.samples),
-                    Ok(chunk) => {
-                        // A current-generation chunk arrived while paused:
-                        // take it out of the channel (freeing a slot) but do
-                        // NOT consume any of it — held at position 0 until
-                        // resume.
-                        self.install(chunk);
-                        break;
-                    }
-                    Err(_) => break, // nothing queued right now
-                }
-            }
-            return self.silence();
+        let paused = self.control.is_paused();
+        // Paused with the fade-out still audible: keep playing (ramping down)
+        // instead of holding. Everything else paused holds position.
+        if paused && self.fade.as_ref().is_none_or(|f| f.pos == 0) {
+            return self.hold_paused(generation);
         }
 
         while self.pos >= self.buffer.len() {
@@ -260,26 +279,64 @@ impl<T: Default + Copy> SampleBuffer<T> {
                 // looking without stalling the callback.
                 Ok(chunk) if chunk.generation < generation => self.recycle(chunk.samples),
                 Ok(chunk) => self.install(chunk),
-                Err(_) => return self.silence(), // underrun -> silence
+                Err(_) => {
+                    // Underrun: nothing left to fade, go straight to hold.
+                    if paused && let Some(f) = &mut self.fade {
+                        f.pos = 0;
+                    }
+                    return self.silence();
+                }
             }
         }
 
-        let val = self.buffer[self.pos];
+        let raw = self.buffer[self.pos];
         self.pos += 1;
 
         if let Some(d) = &mut self.dop {
             // Keep the idle marker alternating seamlessly after real audio.
-            d.next_marker = next_dop_marker(((d.to_word)(val) >> 24) as u8);
+            d.next_marker = next_dop_marker(((d.to_word)(raw) >> 24) as u8);
             d.phase = 0;
         }
+
+        let val = match &self.fade {
+            Some(f) => (f.scale)(raw, f.gain()),
+            None => raw,
+        };
 
         self.frame_phase += 1;
         if self.frame_phase >= self.channels {
             self.frame_phase = 0;
-            self.control.add_played_frames(1);
+            self.control.add_played_frames(self.buffer_generation, 1);
+            if let Some(f) = &mut self.fade {
+                f.step(paused);
+            }
         }
 
         val
+    }
+
+    /// Paused and silent: hold position. A CURRENT-generation buffer is left
+    /// exactly where it is (not advanced, not re-queued) so resume continues
+    /// from this same sample. Stale-generation chunks still sitting in the
+    /// channel are actively drained and discarded (bounded by the channel's
+    /// capacity, non-blocking) so a flush frees the pipeline even without a
+    /// resume in between — see [`Self::next_sample`].
+    #[inline]
+    fn hold_paused(&mut self, generation: u64) -> T {
+        while self.pos >= self.buffer.len() {
+            match self.rx.try_recv() {
+                Ok(chunk) if chunk.generation < generation => self.recycle(chunk.samples),
+                Ok(chunk) => {
+                    // A current-generation chunk arrived while paused: take
+                    // it out of the channel (freeing a slot) but do NOT
+                    // consume any of it — held at position 0 until resume.
+                    self.install(chunk);
+                    break;
+                }
+                Err(_) => break, // nothing queued right now
+            }
+        }
+        self.silence()
     }
 }
 
@@ -297,6 +354,27 @@ impl SampleBuffer<i32> {
             phase: 0,
             to_word: |s| s,
             from_word: |w| w,
+        });
+        self
+    }
+}
+
+impl SampleBuffer<f32> {
+    /// Fade out over [`RAMP_MS`] on pause and in over [`RAMP_MS`] on resume
+    /// instead of cutting to silence, so pausing mid-waveform does not click.
+    /// `sample_rate` is the output device rate. The fade is linear and applied
+    /// per frame (every channel of a frame shares one gain). A buffer created
+    /// while the control is already paused starts silent and fades in on
+    /// resume.
+    #[must_use]
+    pub fn with_pause_fade(mut self, sample_rate: u32) -> Self {
+        let frames = ((sample_rate.max(1) as f32) * (RAMP_MS / 1000.0))
+            .round()
+            .max(1.0) as u32;
+        self.fade = Some(PauseFade {
+            pos: if self.control.is_paused() { 0 } else { frames },
+            frames,
+            scale: |s, g| s * g,
         });
         self
     }
@@ -564,6 +642,165 @@ mod tests {
         ctl.set_paused(true);
         assert_eq!(buf.next_sample(), 0.0);
         assert_eq!(ctl.played_frames(), 2);
+    }
+
+    // ── Pause fade ───────────────────────────────────────────────────────
+
+    /// 1000 Hz: the 5 ms ramp is 5 frames.
+    fn fade_buf(
+        channels: usize,
+    ) -> (
+        std::sync::mpsc::SyncSender<Chunk<f32>>,
+        Arc<OutputControl>,
+        SampleBuffer<f32>,
+    ) {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        let ctl = control();
+        let buf = SampleBuffer::new(rx, Arc::clone(&ctl), channels).with_pause_fade(1000);
+        (tx, ctl, buf)
+    }
+
+    #[test]
+    fn pause_fades_out_linearly_then_holds_and_resume_fades_in() {
+        let (tx, ctl, mut buf) = fade_buf(1);
+        tx.send(Chunk::new(0, vec![1.0; 40])).unwrap();
+
+        assert_eq!(buf.next_sample(), 1.0);
+        ctl.set_paused(true);
+        let down: Vec<f32> = (0..7).map(|_| buf.next_sample()).collect();
+        let expect = [1.0, 0.8, 0.6, 0.4, 0.2, 0.0, 0.0];
+        for (o, e) in down.iter().zip(expect) {
+            assert!((o - e).abs() < 1e-5, "fade-out {down:?}");
+        }
+        // 1 (before pause) + 5 audible fade-out frames consumed; the rest holds.
+        assert_eq!(ctl.played_frames(), 6);
+        for _ in 0..10 {
+            assert_eq!(buf.next_sample(), 0.0);
+        }
+        assert_eq!(
+            ctl.played_frames(),
+            6,
+            "held: nothing consumed while silent"
+        );
+
+        ctl.set_paused(false);
+        let up: Vec<f32> = (0..7).map(|_| buf.next_sample()).collect();
+        let expect = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0];
+        for (o, e) in up.iter().zip(expect) {
+            assert!((o - e).abs() < 1e-5, "fade-in {up:?}");
+        }
+        // Position continued from the end of the fade-out, no sample repeated or lost.
+        assert_eq!(ctl.played_frames(), 13);
+    }
+
+    #[test]
+    fn pause_fade_resume_continues_after_the_consumed_fade_samples() {
+        let (tx, ctl, mut buf) = fade_buf(1);
+        let ramp: Vec<f32> = (0..40).map(|i| (i + 1) as f32).collect();
+        tx.send(Chunk::new(0, ramp)).unwrap();
+        assert_eq!(buf.next_sample(), 1.0);
+        ctl.set_paused(true);
+        // Fade-out reads samples 2..=6 (scaled), then silence.
+        for _ in 0..5 {
+            buf.next_sample();
+        }
+        assert_eq!(buf.next_sample(), 0.0);
+        ctl.set_paused(false);
+        // Resume at sample 7 (index 6) with gain 0, then 0.2*8, ...
+        assert_eq!(buf.next_sample(), 0.0);
+        assert!((buf.next_sample() - 0.2 * 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pause_fade_is_per_frame_across_channels() {
+        let (tx, ctl, mut buf) = fade_buf(2);
+        tx.send(Chunk::new(0, vec![1.0; 40])).unwrap();
+        ctl.set_paused(true);
+        // Both channels of a frame share a gain.
+        let l0 = buf.next_sample();
+        let r0 = buf.next_sample();
+        let l1 = buf.next_sample();
+        let r1 = buf.next_sample();
+        assert_eq!((l0, r0), (1.0, 1.0));
+        assert!((l1 - 0.8).abs() < 1e-5 && l1 == r1);
+        // Ends silent on a frame boundary: 5 frames = 10 samples consumed.
+        for _ in 0..6 {
+            buf.next_sample();
+        }
+        assert_eq!(ctl.played_frames(), 5);
+        assert_eq!(buf.next_sample(), 0.0);
+        assert_eq!(ctl.played_frames(), 5);
+    }
+
+    #[test]
+    fn pause_fade_underrun_while_fading_goes_silent_immediately() {
+        let (tx, ctl, mut buf) = fade_buf(1);
+        tx.send(Chunk::new(0, vec![1.0, 1.0])).unwrap();
+        assert_eq!(buf.next_sample(), 1.0);
+        ctl.set_paused(true);
+        assert!((buf.next_sample() - 1.0).abs() < 1e-5);
+        assert_eq!(buf.next_sample(), 0.0); // underrun mid-fade
+        // New audio arriving while paused is held, not played.
+        tx.send(Chunk::new(0, vec![7.0; 4])).unwrap();
+        assert_eq!(buf.next_sample(), 0.0);
+        ctl.set_paused(false);
+        assert_eq!(buf.next_sample(), 0.0, "fade-in starts from zero");
+    }
+
+    #[test]
+    fn pause_fade_starts_silent_when_paused_and_reverses_mid_fade_in() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(2);
+        let ctl = control();
+        ctl.set_paused(true);
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 1).with_pause_fade(1000);
+        tx.send(Chunk::new(0, vec![1.0; 20])).unwrap();
+        assert_eq!(buf.next_sample(), 0.0, "created paused: starts silent");
+        assert_eq!(ctl.played_frames(), 0);
+
+        ctl.set_paused(false);
+        let up: Vec<f32> = (0..3).map(|_| buf.next_sample()).collect();
+        assert!((up[2] - 0.4).abs() < 1e-5, "{up:?}");
+        // Pausing mid fade-in ramps down from the current gain, not from 1.0.
+        ctl.set_paused(true);
+        let down: Vec<f32> = (0..3).map(|_| buf.next_sample()).collect();
+        assert!((down[0] - 0.6).abs() < 1e-5, "{down:?}");
+        assert!((down[2] - 0.2).abs() < 1e-5, "{down:?}");
+    }
+
+    /// Without `with_pause_fade` (integer / DoP / default) the cut stays immediate.
+    #[test]
+    fn integer_buffer_pause_is_an_immediate_cut() {
+        let (tx, rx) = sync_channel::<Chunk<i32>>(2);
+        let ctl = control();
+        let mut buf: SampleBuffer<i32> = SampleBuffer::new(rx, Arc::clone(&ctl), 1);
+        tx.send(Chunk::new(0, vec![100, 200, 300])).unwrap();
+        assert_eq!(buf.next_sample(), 100);
+        ctl.set_paused(true);
+        assert_eq!(buf.next_sample(), 0);
+        ctl.set_paused(false);
+        assert_eq!(buf.next_sample(), 200);
+    }
+
+    /// A frame consumed from a chunk of an old generation must not be counted
+    /// after `flush()`: the callback read the generation, flush ran, then the
+    /// frame was attributed.
+    #[test]
+    fn played_frame_of_flushed_chunk_is_not_counted_after_flush() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        let ctl = control();
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 1);
+        tx.send(Chunk::new(0, vec![1.0; 4])).unwrap();
+        assert_eq!(buf.next_sample(), 1.0);
+        assert_eq!(ctl.played_frames(), 1);
+
+        ctl.flush();
+        // The in-hand gen-0 tail is dropped; fresh audio counts from zero.
+        tx.send(Chunk::new(1, vec![2.0; 2])).unwrap();
+        assert_eq!(buf.next_sample(), 2.0);
+        assert_eq!(ctl.played_frames(), 1);
+        // Late attribution under the old generation (what a racing callback does).
+        ctl.add_played_frames(0, 1);
+        assert_eq!(ctl.played_frames(), 1);
     }
 
     // ── GainRamp ─────────────────────────────────────────────────────────
