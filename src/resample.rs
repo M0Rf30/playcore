@@ -13,6 +13,13 @@
 //! carries large ultrasonic shaped noise that would otherwise alias into the
 //! audible band — while the `Linear` mode uses cheap polynomial interpolation
 //! with no anti-aliasing.
+//!
+//! # Real-time safety
+//!
+//! [`StreamResampler::process`] and [`StreamResampler::flush`] return a freshly
+//! allocated `Vec` on every call (and the first call also grows the internal
+//! accumulator). They are meant for the decode thread; never call them from the
+//! device callback. [`StreamResampler::reset`] does not allocate.
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
@@ -121,19 +128,42 @@ impl StreamResampler {
     /// across calls so block boundaries stay continuous. The filter's leading
     /// latency is dropped, so the output is time-aligned with the input; call
     /// [`Self::flush`] at the end of a stream to get the remaining tail.
+    ///
+    /// `input` need not hold a whole number of frames: a trailing partial frame
+    /// is kept and completed by the next call, so channels never shift. Allocates
+    /// the returned `Vec`; see the module docs.
+    ///
+    /// If rubato reports an error the failure is logged, the buffered input is
+    /// discarded (so it cannot grow without bound) and the output produced so
+    /// far is returned.
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        self.frames_in += (input.len() / self.channels) as u64;
+        let ch = self.channels;
+        let before = self.input.len() / ch;
         self.input.extend_from_slice(input);
+        self.frames_in += (self.input.len() / ch - before) as u64;
         self.drain_chunks()
+    }
+
+    /// Discard all buffered input, filter history and counters without producing
+    /// any output (e.g. after a seek). The resampler is ready for a new stream.
+    /// Does not allocate.
+    pub fn reset(&mut self) {
+        self.resampler.reset();
+        self.input.clear();
+        self.delay_left = self.resampler.output_delay();
+        self.frames_in = 0;
+        self.frames_out = 0;
     }
 
     /// Resample every complete chunk currently buffered in `self.input`.
     fn drain_chunks(&mut self) -> Vec<f32> {
         let ch = self.channels;
         let chunk_samples = self.chunk * ch;
-        let mut out = Vec::new();
+        let chunks = self.input.len() / chunk_samples;
+        let mut out = Vec::with_capacity(chunks * self.scratch.len());
+        let mut consumed = 0usize;
 
-        while self.input.len() >= chunk_samples {
+        while self.input.len() - consumed >= chunk_samples {
             let indexing = Indexing {
                 input_offset: 0,
                 output_offset: 0,
@@ -143,32 +173,37 @@ impl StreamResampler {
 
             // Borrow three disjoint fields (`input`, `scratch`, `resampler`)
             // inside a block so the adapters release them before we read the
-            // output and drain the input below.
-            let (nbr_in, nbr_out) = {
-                let in_adapter =
-                    match InterleavedSlice::new(&self.input[..chunk_samples], ch, self.chunk) {
-                        Ok(a) => a,
-                        Err(_) => break,
-                    };
+            // output below.
+            let result = {
+                let in_adapter = InterleavedSlice::new(
+                    &self.input[consumed..consumed + chunk_samples],
+                    ch,
+                    self.chunk,
+                );
                 let out_cap = self.scratch.len() / ch;
-                let mut out_adapter =
-                    match InterleavedSlice::new_mut(&mut self.scratch, ch, out_cap) {
-                        Ok(a) => a,
-                        Err(_) => break,
-                    };
-                match self.resampler.process_into_buffer(
-                    &in_adapter,
-                    &mut out_adapter,
-                    Some(&indexing),
-                ) {
-                    Ok(counts) => counts,
-                    Err(_) => break,
+                let out_adapter = InterleavedSlice::new_mut(&mut self.scratch, ch, out_cap);
+                match (in_adapter, out_adapter) {
+                    (Ok(in_adapter), Ok(mut out_adapter)) => self
+                        .resampler
+                        .process_into_buffer(&in_adapter, &mut out_adapter, Some(&indexing))
+                        .map_err(|e| e.to_string()),
+                    (Err(e), _) => Err(e.to_string()),
+                    (_, Err(e)) => Err(e.to_string()),
+                }
+            };
+            let (nbr_in, nbr_out) = match result {
+                Ok(counts) => counts,
+                Err(e) => {
+                    log::error!("resampler failed, dropping buffered input: {e}");
+                    consumed = self.input.len();
+                    break;
                 }
             };
 
             // Guard against a pathological zero-consumption result that would
             // otherwise spin forever.
             if nbr_in == 0 {
+                log::error!("resampler consumed no input, stopping");
                 break;
             }
 
@@ -177,9 +212,10 @@ impl StreamResampler {
             self.delay_left -= skip;
             out.extend_from_slice(&self.scratch[skip * ch..nbr_out * ch]);
             self.frames_out += (nbr_out - skip) as u64;
-            self.input.drain(..nbr_in * ch);
+            consumed += nbr_in * ch;
         }
 
+        self.input.drain(..consumed);
         out
     }
 
@@ -187,12 +223,14 @@ impl StreamResampler {
     /// further silence to drain the filter) and return the remaining output,
     /// trimmed so that the total output of the stream is exactly
     /// `round(input_frames × ratio)` frames. The resampler is then reset and
-    /// ready for a new stream.
+    /// ready for a new stream. Allocates the returned `Vec`.
     pub fn flush(&mut self) -> Vec<f32> {
         let ch = self.channels;
         let expected = (self.frames_in as f64 * self.ratio).round() as u64;
         let mut out = Vec::new();
         let mut produced = self.frames_out;
+        // Drop a trailing partial frame: it was never counted in `frames_in`.
+        self.input.truncate(self.input.len() / ch * ch);
         // Each pass feeds at least one chunk of (padded) input, so the filter
         // latency is drained after a few passes at most.
         let mut passes = 0;
@@ -206,11 +244,7 @@ impl StreamResampler {
             let excess = ((produced - expected) as usize).min(out.len() / ch);
             out.truncate(out.len() - excess * ch);
         }
-        self.resampler.reset();
-        self.input.clear();
-        self.delay_left = self.resampler.output_delay();
-        self.frames_in = 0;
-        self.frames_out = 0;
+        self.reset();
         out
     }
 }
@@ -359,5 +393,91 @@ mod tests {
         out.extend(rs.flush());
         let idx = out.iter().position(|&s| s > 0.5).expect("step present");
         assert!(idx.abs_diff(8000) < 64, "step at {idx}, expected ~8000");
+    }
+
+    fn step_position(src: u32, dst: u32, q: ResamplerQuality, step_at: usize) -> usize {
+        let mut rs = StreamResampler::new(src, dst, 1, q).unwrap();
+        let mut input = vec![0.0f32; step_at];
+        input.extend(vec![1.0f32; step_at]);
+        let mut out = rs.process(&input);
+        out.extend(rs.flush());
+        out.iter().position(|&s| s > 0.5).expect("step present")
+    }
+
+    #[test]
+    fn downsample_is_time_aligned() {
+        let idx = step_position(96000, 48000, ResamplerQuality::SincMedium, 8000);
+        assert!(idx.abs_diff(4000) < 64, "step at {idx}, expected ~4000");
+    }
+
+    #[test]
+    fn linear_quality_is_time_aligned() {
+        let idx = step_position(48000, 96000, ResamplerQuality::Linear, 4000);
+        assert!(idx.abs_diff(8000) < 64, "step at {idx}, expected ~8000");
+    }
+
+    #[test]
+    fn multichannel_keeps_channels_separate() {
+        let ch = 3;
+        let levels = [0.1f32, 0.2, 0.3];
+        let mut rs = StreamResampler::new(44100, 48000, ch, ResamplerQuality::SincFast).unwrap();
+        let input: Vec<f32> = (0..CHUNK_FRAMES * 8)
+            .flat_map(|_| levels.iter().copied())
+            .collect();
+        let out = rs.process(&input);
+        assert_eq!(out.len() % ch, 0);
+        let frames = out.len() / ch;
+        assert!(frames > 1000);
+        for f in frames / 2 - 50..frames / 2 + 50 {
+            for c in 0..ch {
+                assert!(
+                    (out[f * ch + c] - levels[c]).abs() < 1e-3,
+                    "frame {f} ch {c}: {}",
+                    out[f * ch + c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_frame_input_is_carried_not_channel_shifted() {
+        let ch = 2;
+        let n = 5000usize;
+        let signal: Vec<f32> = (0..n * ch)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.5 })
+            .collect();
+        let run = |blocks: &[usize]| {
+            let mut rs =
+                StreamResampler::new(44100, 48000, ch, ResamplerQuality::SincFast).unwrap();
+            let mut out = Vec::new();
+            let mut pos = 0;
+            for &len in blocks {
+                out.extend(rs.process(&signal[pos..pos + len]));
+                pos += len;
+            }
+            assert_eq!(pos, signal.len());
+            out.extend(rs.flush());
+            out
+        };
+        let whole = run(&[signal.len()]);
+        // Odd sample counts split frames across calls.
+        let split = run(&[1001, 3, 2999, signal.len() - 1001 - 3 - 2999]);
+        assert_eq!(whole, split);
+        assert_eq!(whole.len() % ch, 0);
+    }
+
+    #[test]
+    fn reset_discards_state_without_output() {
+        let mut rs = StreamResampler::new(44100, 48000, 2, ResamplerQuality::SincMedium).unwrap();
+        let _ = rs.process(&vec![0.7f32; 3000 * 2]);
+        rs.reset();
+        assert!(rs.flush().is_empty(), "reset must drop buffered input");
+        let mut total = rs.process(&vec![0.1f32; 5000 * 2]).len() / 2;
+        total += rs.flush().len() / 2;
+        let expected = (5000.0f64 * 48000.0 / 44100.0).round() as usize;
+        assert!(
+            total.abs_diff(expected) <= 1,
+            "got {total}, expected {expected}"
+        );
     }
 }

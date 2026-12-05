@@ -22,7 +22,7 @@ use symphonia::core::formats::{
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
-use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
 // DSD codec type (from Symphonia with DSD support)
 use symphonia::default::formats::CODEC_TYPE_DSD;
 
@@ -78,7 +78,10 @@ pub struct SymphoniaDecoder {
     time_base: Option<TimeBase>,
     channel_data_layout: Option<ChannelDataLayout>,
     bit_order: Option<BitOrder>,
-    uses_pcm_conversion: bool,
+    /// Requested output rate of the active DSD-to-PCM conversion; `None` while the DSD stream
+    /// is passed through raw. This is the rate asked for, not the one the decoder settled on
+    /// (see `sample_rate`).
+    pcm_output_rate: Option<u32>,
     /// ICY "now playing" title source when decoding a remote stream.
     stream_title: Option<TitleSource>,
     /// Whether the decoder trims encoder delay/padding (`packet.trim_start`/`trim_end`).
@@ -91,6 +94,20 @@ pub struct SymphoniaDecoder {
     /// requested position (e.g. a packet boundary, or a seek pre-roll in Matroska), and
     /// decoded frames before the requested timestamp are discarded.
     seek_skip: Option<SeekSkip>,
+    /// Bumped every time the output format (sample rate / channel count) changes mid-stream.
+    format_generation: u64,
+    /// The demuxer asked for a reset while `read` already held samples of the old format:
+    /// those are returned first and the reset is carried out by the next call.
+    pending_reset: bool,
+    /// The decoder started producing another format while `read` already held samples of the
+    /// old one; applied (and `format_generation` bumped) by the next call.
+    pending_format: Option<(u32, u8)>,
+    /// Number of demuxer resets handled so far (detects a rebuild during a failed seek).
+    reset_epoch: u32,
+    /// The demuxer reported `UnexpectedEof` as the end of the stream.
+    truncated: bool,
+    /// Where the last successful seek actually landed, in seconds.
+    landed_position: Option<f64>,
 }
 
 impl SymphoniaDecoder {
@@ -253,11 +270,17 @@ impl SymphoniaDecoder {
             time_base,
             channel_data_layout,
             bit_order,
-            uses_pcm_conversion: false,
+            pcm_output_rate: None,
             stream_title: None,
             gapless,
             ended: false,
             seek_skip: None,
+            format_generation: 0,
+            pending_reset: false,
+            pending_format: None,
+            reset_epoch: 0,
+            truncated: false,
+            landed_position: None,
         };
 
         // Some containers don't declare the channel count in the codec
@@ -285,17 +308,13 @@ impl SymphoniaDecoder {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return Ok(()), // EOS with no decodable audio.
                 Err(SymphoniaError::ResetRequired) => {
-                    self.reinit_after_reset().map_err(|e| {
-                        Error::from_symphonia_context(
-                            "Failed to reinitialise after stream change",
-                            e,
-                        )
-                    })?;
+                    self.reinit_checked()?;
                     continue;
                 }
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    self.truncated = true;
                     return Ok(());
                 }
                 Err(e) => {
@@ -307,6 +326,7 @@ impl SymphoniaDecoder {
                 continue;
             }
 
+            let raw_dsd = self.is_raw_dsd();
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 Err(SymphoniaError::DecodeError(_)) => continue,
@@ -322,7 +342,7 @@ impl SymphoniaDecoder {
             self.channels = Some(decoded.spec().channels().count() as u8);
             // A pass-through DSD buffer's `AudioSpec` rate is `dsd_rate / 8` (one frame = one
             // byte per channel), but the decoder's rate must stay the DSD rate (DoP needs it).
-            if !(self.codec_id == CODEC_TYPE_DSD && !self.uses_pcm_conversion) {
+            if !raw_dsd {
                 self.sample_rate = decoded.spec().rate();
             }
             decoded.copy_to_vec_interleaved(&mut self.sample_buf);
@@ -344,14 +364,25 @@ impl SymphoniaDecoder {
         self.codec_id == CODEC_TYPE_DSD
     }
 
-    /// Enable PCM conversion for DSD (can be called multiple times with different rates)
+    /// DSD that is passed through undecoded (the DoP path): [`Self::read_dsd_raw`] applies.
+    fn is_raw_dsd(&self) -> bool {
+        self.codec_id == CODEC_TYPE_DSD && self.pcm_output_rate.is_none()
+    }
+
+    /// Enable PCM conversion for DSD (can be called multiple times with different rates).
+    ///
+    /// Switching decoders discards any audio buffered by the previous one, so call this before
+    /// reading. Repeating the call with the already requested `output_rate` is a no-op even if
+    /// the decoder settled on a different actual rate ([`Self::sample_rate`]). Afterwards
+    /// [`Self::read_dsd_raw`] is refused.
     pub fn enable_pcm_conversion(&mut self, output_rate: u32) -> Result<()> {
         if self.codec_id != CODEC_TYPE_DSD {
             return Ok(()); // Not DSD, nothing to do
         }
 
-        // If already enabled at the same rate, nothing to do
-        if self.uses_pcm_conversion && self.sample_rate == output_rate {
+        // If already enabled at the same requested rate, nothing to do (keeps the decimator's
+        // filter state).
+        if self.pcm_output_rate == Some(output_rate) {
             return Ok(());
         }
 
@@ -370,6 +401,7 @@ impl SymphoniaDecoder {
         let input_rate = audio
             .sample_rate
             .ok_or_else(|| Error::other("Sample rate not available"))?;
+        let channels = audio.channels.as_ref().map(|c| c.count() as u8);
 
         // Clone params and add PCM conversion mode via extra_data
         let mut params_with_pcm = audio.clone();
@@ -392,18 +424,113 @@ impl SymphoniaDecoder {
             .sample_rate
             .ok_or_else(|| Error::other("Decoder sample rate not available"))?;
 
-        // Replace decoder
+        // Replace the decoder; whatever the old one buffered or still owed a seek is stale.
         self.decoder = decoder;
         self.sample_rate = actual_sample_rate;
-        self.uses_pcm_conversion = true;
+        if channels.is_some() {
+            self.channels = channels;
+        }
+        self.pcm_output_rate = Some(output_rate);
+        self.sample_buf.clear();
+        self.sample_pos = 0;
+        self.seek_skip = None;
+        self.pending_format = None;
 
         Ok(())
     }
 
+    /// Bumped each time the output format (sample rate / channel count) changes mid-stream,
+    /// e.g. at a link boundary of a chained Ogg stream or when an implicitly signalled HE-AAC
+    /// stream starts decoding at twice its core rate.
+    ///
+    /// [`Self::read`] never mixes two formats in one call: it returns the old format's samples
+    /// first, then reports the change by bumping this counter. After a call that left it
+    /// different from its value before the call, every sample that call returned is in the new
+    /// [`Self::format`]; a consumer that opened an output for the old format must reopen it.
+    /// [`Self::read_dsd_raw`] hands out one packet per call, so the same rule holds there.
+    #[must_use]
+    pub fn format_generation(&self) -> u64 {
+        self.format_generation
+    }
+
+    /// `true` once the demuxer ended the stream with `UnexpectedEof`: the source was cut off
+    /// (a dropped download, a partly written file) instead of ending cleanly. [`Self::read`]
+    /// still returns `Ok(0)` then, after delivering everything that was decodable. Cleared by
+    /// a successful seek.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Where the last successful seek actually landed, in seconds: the start of the demuxer's
+    /// packet at or before the requested position (`None` before any seek, after a seek to the
+    /// end of the stream, or when the track has no time base).
+    ///
+    /// PCM output starts exactly at the requested position regardless, because the frames in
+    /// front of it are discarded. Raw DSD ([`Self::read_dsd_raw`]) is not decoded, so it starts
+    /// at this packet boundary instead and can precede the request by up to one block.
+    #[must_use]
+    pub fn landed_position(&self) -> Option<f64> {
+        self.landed_position
+    }
+
+    fn reinit_checked(&mut self) -> Result<()> {
+        self.reinit_after_reset().map_err(|e| {
+            Error::from_symphonia_context("Failed to reinitialise after stream change", e)
+        })
+    }
+
+    /// Carry out a reset or format change `read` deferred to keep two formats out of one call.
+    fn apply_pending(&mut self) -> Result<()> {
+        if self.pending_reset {
+            self.pending_reset = false;
+            self.reinit_checked()?;
+        }
+        if let Some((rate, channels)) = self.pending_format.take() {
+            self.set_output_format(rate, channels);
+        }
+        Ok(())
+    }
+
+    /// Adopt the output format of freshly decoded audio, bumping the generation on a change.
+    fn set_output_format(&mut self, rate: u32, channels: u8) {
+        let changed = rate != self.sample_rate || self.channels.is_some_and(|c| c != channels);
+        if changed {
+            log::warn!(
+                "stream format changed mid-stream: {} Hz/{:?} ch -> {} Hz/{} ch",
+                self.sample_rate,
+                self.channels,
+                rate,
+                channels
+            );
+            self.format_generation += 1;
+        }
+        self.sample_rate = rate;
+        self.channels = Some(channels);
+    }
+
+    /// The demuxer or decoder asked for a reset. With samples already in the caller's buffer
+    /// the reset is deferred to the next call (`true`: stop reading now); otherwise it is done
+    /// here (`false`: carry on).
+    fn handle_reset(&mut self, samples_written: usize) -> Result<bool> {
+        if samples_written > 0 {
+            self.pending_reset = true;
+            return Ok(true);
+        }
+        self.reinit_checked()?;
+        Ok(false)
+    }
+
+    /// Fill `buffer` with interleaved `f32` samples and return how many were written.
+    ///
+    /// `Ok(0)` means the end of the stream (see [`Self::truncated`] for a cut-off one) unless
+    /// `buffer` is empty, in which case nothing is read. A short read is not the end: a call
+    /// also returns early at a mid-stream format change, see [`Self::format_generation`].
     pub fn read(&mut self, buffer: &mut [f32]) -> Result<usize> {
-        if self.ended {
+        if buffer.is_empty() || self.ended {
             return Ok(0);
         }
+        self.apply_pending()?;
         let mut samples_written = 0;
 
         while samples_written < buffer.len() {
@@ -427,17 +554,15 @@ impl SymphoniaDecoder {
                 Err(SymphoniaError::ResetRequired) => {
                     // A new link of a chained stream (or a changed stream): the track list
                     // must be re-read and the decoder re-created.
-                    self.reinit_after_reset().map_err(|e| {
-                        Error::from_symphonia_context(
-                            "Failed to reinitialise after stream change",
-                            e,
-                        )
-                    })?;
+                    if self.handle_reset(samples_written)? {
+                        break;
+                    }
                     continue;
                 }
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    self.truncated = true;
                     break;
                 }
                 Err(e) => {
@@ -473,12 +598,9 @@ impl SymphoniaDecoder {
                 Err(SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)) => continue,
                 // The stream changed under the decoder: rebuild it, then carry on.
                 Err(SymphoniaError::ResetRequired) => {
-                    self.reinit_after_reset().map_err(|e| {
-                        Error::from_symphonia_context(
-                            "Failed to reinitialise after stream change",
-                            e,
-                        )
-                    })?;
+                    if self.handle_reset(samples_written)? {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -487,7 +609,7 @@ impl SymphoniaDecoder {
             };
 
             // For DSD with PCM conversion, the decoder must return F32.
-            if self.uses_pcm_conversion && !matches!(decoded, GenericAudioBufferRef::F32(_)) {
+            if self.pcm_output_rate.is_some() && !matches!(decoded, GenericAudioBufferRef::F32(_)) {
                 log::error!("DSD-to-PCM decoder returned a non-F32 buffer");
                 return Err(Error::other(
                     "DSD decoder returned wrong sample format".to_owned(),
@@ -497,11 +619,6 @@ impl SymphoniaDecoder {
             // Skip empty packets (can happen with metadata or padding).
             if decoded.frames() == 0 {
                 continue;
-            }
-
-            // Update channels if not yet known.
-            if self.channels.is_none() {
-                self.channels = Some(decoded.spec().channels().count() as u8);
             }
 
             // Copy decoded audio as interleaved f32 into the reusable buffer.
@@ -514,18 +631,52 @@ impl SymphoniaDecoder {
             // seek pre-roll earlier).
             let skip_frames = self.seek_skip_frames(&packet, frames, rate);
             self.sample_pos = (skip_frames * channel_count).min(self.sample_buf.len());
+
+            // The decoder's real output format can differ from what the container declared (the
+            // channel count of some containers, implicitly signalled HE-AAC) or change at a
+            // link boundary. Raw DSD keeps the DSD rate; its buffers carry `rate / 8`.
+            if !self.is_raw_dsd() {
+                let channels = channel_count as u8;
+                match self.channels {
+                    None if rate == self.sample_rate => self.channels = Some(channels),
+                    known if known != Some(channels) || rate != self.sample_rate => {
+                        if samples_written > 0 {
+                            // Samples of the old format are already in the caller's buffer.
+                            self.pending_format = Some((rate, channels));
+                            break;
+                        }
+                        self.set_output_format(rate, channels);
+                    }
+                    _ => {}
+                }
+            }
         }
 
         Ok(samples_written)
     }
 
+    /// Seek to `position` seconds. Seeking to (or past) the end of the stream succeeds and ends
+    /// it: [`Self::read`] then returns 0.
+    ///
+    /// PCM output continues exactly at `position`; raw DSD continues at the demuxer's packet
+    /// boundary, see [`Self::landed_position`]. A failed seek leaves the decoder as it was when
+    /// the source refused it up front (not seekable); after any other failure the demuxer
+    /// position is unknown, so buffered audio is dropped and decoding resumes from wherever the
+    /// demuxer is.
     pub fn seek(&mut self, position: f64) -> Result<()> {
-        if position < 0.0 {
+        if !position.is_finite() || position < 0.0 {
             return Err(Error::other("Invalid seek position"));
         }
 
-        let time = Time::try_from_secs_f64(position)
-            .ok_or_else(|| Error::other("Invalid seek position"))?;
+        // A reset the previous `read` deferred must be carried out first: the demuxer already
+        // sits in the new link.
+        self.apply_pending()?;
+
+        let Some(time) = Time::try_from_secs_f64(position) else {
+            // Finite but beyond anything `Time` can express: past the end of any stream.
+            self.finish_seek(None);
+            return Ok(());
+        };
 
         // A seek to (or past) the end of a stream of known length just ends
         // the song, like MPD (`Player::SeekDecoder` clamps to the song length
@@ -534,12 +685,14 @@ impl SymphoniaDecoder {
         // out-of-range, flac runs into the end of the file while searching —
         // and either way the reader is left wherever it was. So on those
         // errors report end of stream from `read` ourselves instead of
-        // failing the seek.
+        // failing the seek. `total_duration` is only an estimate, so a seek the
+        // demuxer accepts is never second-guessed.
         let at_end = self.total_duration.is_some_and(|d| position >= d);
 
         // The demuxer may need a reset to complete the seek (a time seek into another link of
         // a chained Ogg stream): re-read the tracks, re-create the decoder, repeat the seek.
-        self.seek_skip = None;
+        let epoch = self.reset_epoch;
+        let previous_skip = self.seek_skip.take();
         let seeked = match seek_with_resets(self, time, MAX_SEEK_RESETS) {
             Ok(seeked) => Some(seeked),
             Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) if at_end => None,
@@ -548,27 +701,52 @@ impl SymphoniaDecoder {
             {
                 None
             }
-            // MPD's text for an unseekable source (`DecoderControl::Seek`:
-            // `throw std::runtime_error("Not seekable")`), which `seek` /
-            // `seekcur` now show the client verbatim.
-            Err(SymphoniaError::SeekError(SeekErrorKind::Unseekable)) => {
-                return Err(Error::other("Not seekable"));
+            Err(e) => {
+                if matches!(
+                    e,
+                    SymphoniaError::SeekError(
+                        SeekErrorKind::Unseekable | SeekErrorKind::ForwardOnly
+                    )
+                ) && self.reset_epoch == epoch
+                {
+                    // Refused before the demuxer moved: playback continues undisturbed.
+                    self.seek_skip = previous_skip;
+                } else {
+                    // The demuxer may have moved: buffered pre-seek audio no longer belongs to
+                    // its position.
+                    self.decoder.reset();
+                    self.sample_buf.clear();
+                    self.sample_pos = 0;
+                    self.pending_format = None;
+                }
+                return Err(seek_error(e));
             }
-            Err(e) => return Err(Error::from_symphonia_context("Seek failed", e)),
         };
 
+        self.finish_seek(seeked);
+        Ok(())
+    }
+
+    /// Settle the decoder state after a completed seek; `None` means the seek went to the end
+    /// of the stream without the demuxer moving there.
+    fn finish_seek(&mut self, seeked: Option<SeekedTo>) {
         self.decoder.reset();
         self.sample_buf.clear();
         self.sample_pos = 0;
-        self.ended = at_end;
+        self.pending_format = None;
+        self.ended = seeked.is_none();
+        self.truncated = false;
 
+        self.landed_position = seeked.and_then(|s| {
+            self.time_base?
+                .calc_time(s.actual_ts)
+                .map(|t| t.as_secs_f64())
+        });
         // Raw (pass-through) DSD is not decoded here, so there is nothing to discard.
-        let raw_dsd = self.codec_id == CODEC_TYPE_DSD && !self.uses_pcm_conversion;
-        self.seek_skip = seeked.filter(|_| !raw_dsd && !at_end).and_then(|s| {
+        let raw_dsd = self.is_raw_dsd();
+        self.seek_skip = seeked.filter(|_| !raw_dsd).and_then(|s| {
             SeekSkip::new(s.required_ts, s.actual_ts, self.time_base, self.sample_rate)
         });
-
-        Ok(())
     }
 
     /// Number of leading frames of the just-decoded `packet` to discard to honour a pending
@@ -581,15 +759,7 @@ impl SymphoniaDecoder {
         let Some(skip) = self.seek_skip.as_mut() else {
             return 0;
         };
-        // `pts` is the start of the decoded block. With gapless on, the decoder has already
-        // removed the `trim_start` frames (encoder delay / pre-roll flagged by the demuxer)
-        // from the buffer, so the first frame left sits `trim_start` after `pts`; with it off
-        // nothing is trimmed and the buffer starts at `pts`.
-        let valid_start = if self.gapless {
-            packet.pts.saturating_add(packet.trim_start)
-        } else {
-            packet.pts
-        };
+        let valid_start = valid_start(packet.pts, packet.trim_start, self.gapless, tb, rate);
         let (n, done) = skip.advance(valid_start, frames, tb, rate);
         if done {
             self.seek_skip = None;
@@ -617,19 +787,17 @@ impl SymphoniaDecoder {
             };
 
         let is_dsd = audio.codec == CODEC_TYPE_DSD;
-        let keep_pcm = self.uses_pcm_conversion && is_dsd;
+        let pcm_rate = self.pcm_output_rate.filter(|_| is_dsd);
         let mut params = audio.clone();
-        if keep_pcm {
-            // `sample_rate` is the PCM output rate while DSD-to-PCM conversion is active.
-            params.extra_data = Some(self.sample_rate.to_le_bytes().to_vec().into_boxed_slice());
+        if let Some(rate) = pcm_rate {
+            // Keep converting at the rate that was asked for (not the one the decoder settled on).
+            params.extra_data = Some(rate.to_le_bytes().to_vec().into_boxed_slice());
         }
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &decoder_options(self.gapless))?;
 
         // Pass-through DSD keeps the container (DSD) rate, which DoP needs.
-        let new_rate = if keep_pcm {
-            self.sample_rate
-        } else if is_dsd {
+        let new_rate = if pcm_rate.is_none() && is_dsd {
             audio.sample_rate.unwrap_or(self.sample_rate)
         } else {
             decoder
@@ -638,10 +806,16 @@ impl SymphoniaDecoder {
                 .or(audio.sample_rate)
                 .unwrap_or(self.sample_rate)
         };
-        let new_channels = audio.channels.as_ref().map(|c| c.count() as u8);
-        if new_rate != self.sample_rate || (new_channels.is_some() && new_channels != self.channels)
-        {
-            // The output was opened for the first link's format and cannot follow.
+        // A link that does not declare its channel count keeps the previous one until the first
+        // decoded buffer tells (see `read`).
+        let new_channels = audio
+            .channels
+            .as_ref()
+            .map(|c| c.count() as u8)
+            .or(self.channels);
+        if new_rate != self.sample_rate || new_channels != self.channels {
+            // The output was opened for the previous link's format; consumers learn of the
+            // change through `format_generation`.
             log::warn!(
                 "stream format changed mid-stream: {} Hz/{:?} ch -> {} Hz/{:?} ch",
                 self.sample_rate,
@@ -649,6 +823,7 @@ impl SymphoniaDecoder {
                 new_rate,
                 new_channels
             );
+            self.format_generation += 1;
         }
 
         self.decoder = decoder;
@@ -659,11 +834,13 @@ impl SymphoniaDecoder {
         self.channels = new_channels;
         self.channel_data_layout = audio.channel_data_layout;
         self.bit_order = audio.bit_order;
-        self.uses_pcm_conversion = keep_pcm;
+        self.pcm_output_rate = pcm_rate;
         self.sample_buf.clear();
         self.sample_pos = 0;
         self.seek_skip = None;
+        self.pending_format = None;
         self.current_bitrate = None;
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -702,13 +879,24 @@ impl SymphoniaDecoder {
         self.bit_order
     }
 
-    /// Read raw DSD data (for DoP encoding).
-    /// Returns raw DSD bytes without conversion.
+    /// Read raw DSD data (for DoP encoding): the next packet's bytes, without conversion;
+    /// `Ok(0)` is the end of the stream (see [`Self::truncated`]).
+    ///
+    /// Only valid for a DSD stream that is passed through, i.e. [`Self::is_dsd`] and
+    /// [`Self::enable_pcm_conversion`] not called; anything else is an error, since the bytes
+    /// would be encoded packets or not match [`Self::sample_rate`]. After a seek the first
+    /// packet starts at [`Self::landed_position`], which can precede the requested position.
     pub fn read_dsd_raw(&mut self, buffer: &mut Vec<u8>) -> Result<usize> {
         buffer.clear();
+        if !self.is_raw_dsd() {
+            return Err(Error::other(
+                "read_dsd_raw requires a raw DSD stream (not DSD, or PCM conversion enabled)",
+            ));
+        }
         if self.ended {
             return Ok(0);
         }
+        self.apply_pending()?;
 
         let packet = next_dsd_packet(
             self,
@@ -722,6 +910,7 @@ impl SymphoniaDecoder {
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    d.truncated = true;
                     Ok(DsdPacketEvent::End)
                 }
                 Err(SymphoniaError::ResetRequired) => Ok(DsdPacketEvent::Reset),
@@ -730,11 +919,7 @@ impl SymphoniaDecoder {
                     e,
                 )),
             },
-            |d| {
-                d.reinit_after_reset().map_err(|e| {
-                    Error::from_symphonia_context("Failed to reinitialise after stream change", e)
-                })
-            },
+            Self::reinit_checked,
         )?;
 
         let Some(packet) = packet else {
@@ -870,6 +1055,48 @@ pub(crate) fn ticks_to_frames(ticks: u64, tb: TimeBase, rate: u32) -> u64 {
     u64::try_from((num + denom / 2) / denom).unwrap_or(u64::MAX)
 }
 
+/// Convert `frames` at `rate` Hz into ticks of timebase `tb` (rounded to nearest).
+pub(crate) fn frames_to_ticks(frames: u64, tb: TimeBase, rate: u32) -> u64 {
+    let denom = u128::from(tb.numer.get()) * u128::from(rate);
+    if denom == 0 {
+        return frames;
+    }
+    let num = u128::from(frames) * u128::from(tb.denom.get());
+    u64::try_from((num + denom / 2) / denom).unwrap_or(u64::MAX)
+}
+
+/// Timestamp of the first frame left in the decoded buffer of a packet.
+///
+/// `pts` is the start of the decoded block. With gapless on, the decoder has already removed the
+/// `trim_start` frames (encoder delay / pre-roll flagged by the demuxer) from the buffer, so the
+/// first frame left sits that many *output frames* after `pts`: the decoder counts them at its
+/// output `rate`, which is not the time base rate for implicit HE-AAC (core-rate time base,
+/// double-rate output). With gapless off nothing is trimmed and the buffer starts at `pts`.
+pub(crate) fn valid_start(
+    pts: Timestamp,
+    trim_start: Duration,
+    gapless: bool,
+    tb: TimeBase,
+    rate: u32,
+) -> Timestamp {
+    if gapless {
+        pts.saturating_add(Duration::new(frames_to_ticks(trim_start.get(), tb, rate)))
+    } else {
+        pts
+    }
+}
+
+/// Map a Symphonia seek failure to an [`Error`]; an unseekable source gets MPD's text
+/// (`DecoderControl::Seek`: "Not seekable"), shown verbatim by clients, but keeps its
+/// [`MediaErrorKind::Seek`](crate::error::MediaErrorKind::Seek) class like every other seek error.
+fn seek_error(err: SymphoniaError) -> Error {
+    if matches!(err, SymphoniaError::SeekError(SeekErrorKind::Unseekable)) {
+        Error::from_symphonia_message(err, "Not seekable".to_owned())
+    } else {
+        Error::from_symphonia_context("Seek failed", err)
+    }
+}
+
 /// Frames to drop after a seek so playback starts exactly at the requested timestamp.
 ///
 /// `FormatReader::seek` only lands on a packet at or before the target (`actual_ts <=
@@ -929,7 +1156,10 @@ impl SeekSkip {
 /// (`is_dsd` / `enable_pcm_conversion` / `read_dsd_raw` / ...) are deliberately not part of this
 /// trait, so DSD/DoP handling always goes through the concrete [`SymphoniaDecoder`] type.
 pub trait Decoder: Send {
-    /// Fill `buffer` with interleaved `f32` samples; returns the number written (0 = end).
+    /// Fill `buffer` with interleaved `f32` samples; returns the number written. 0 is the end
+    /// of the stream, except for an empty `buffer` (nothing is read). A call may return fewer
+    /// samples than asked for, e.g. at a mid-stream format change (see
+    /// [`Self::format_generation`]).
     fn read(&mut self, buffer: &mut [f32]) -> Result<usize>;
     /// Seek to `position` seconds.
     fn seek(&mut self, position: f64) -> Result<()>;
@@ -937,6 +1167,18 @@ pub trait Decoder: Send {
     fn format(&self) -> AudioFormat;
     /// Total duration in seconds, if known.
     fn duration(&self) -> Option<f64>;
+    /// Counter bumped whenever [`Self::format`] changes mid-stream. A `read` never mixes two
+    /// formats: when the counter differs from its value before the call, everything that call
+    /// returned is in the new format. The default (0) is for decoders whose format never
+    /// changes.
+    fn format_generation(&self) -> u64 {
+        0
+    }
+    /// `true` once the source ended with an unexpected EOF (cut off) rather than cleanly. The
+    /// default (`false`) is for decoders that cannot tell.
+    fn truncated(&self) -> bool {
+        false
+    }
 }
 
 impl Decoder for SymphoniaDecoder {
@@ -951,6 +1193,12 @@ impl Decoder for SymphoniaDecoder {
     }
     fn duration(&self) -> Option<f64> {
         self.duration()
+    }
+    fn format_generation(&self) -> u64 {
+        self.format_generation()
+    }
+    fn truncated(&self) -> bool {
+        self.truncated()
     }
 }
 
@@ -1088,6 +1336,208 @@ mod tests {
         }
         let err = d.seek(0.0).unwrap_err();
         assert_eq!(err.media_kind(), Some(crate::error::MediaErrorKind::Seek));
+    }
+
+    #[test]
+    fn seek_the_demuxer_accepts_is_honoured_even_past_the_estimated_duration() {
+        // `total_duration` is an estimate; here it undershoots the real 1 s.
+        let mut d = open_wav(8000);
+        d.total_duration = Some(0.25);
+        d.seek(0.5).unwrap();
+        assert_eq!(read_all(&mut d).len(), 2 * 4000);
+        assert!(d.landed_position().is_some_and(|p| p <= 0.5 && p > 0.0));
+    }
+
+    #[test]
+    fn seek_beyond_the_representable_range_ends_the_stream() {
+        let mut d = open_wav(800);
+        d.seek(1e30).unwrap();
+        assert!(read_all(&mut d).is_empty());
+        assert_eq!(d.landed_position(), None);
+        assert_eq!(
+            d.seek(f64::INFINITY).unwrap_err().message(),
+            "Invalid seek position"
+        );
+        d.seek(0.0).unwrap();
+        assert_eq!(read_all(&mut d).len(), 1600);
+    }
+
+    #[test]
+    fn refused_seek_leaves_the_stream_undisturbed() {
+        let frames = 4000u32;
+        let open = || {
+            let mut hint = Hint::new();
+            hint.with_extension("wav");
+            SymphoniaDecoder::open_source(
+                Box::new(StreamSource::new(Cursor::new(wav(frames)))),
+                hint,
+                DecoderOptions::default(),
+            )
+            .unwrap()
+        };
+        let mut reference = open();
+        let mut expected = vec![0.0f32; 600];
+        assert_eq!(reference.read(&mut expected).unwrap(), 600);
+
+        let mut d = open();
+        let mut got = vec![0.0f32; 600];
+        assert_eq!(d.read(&mut got[..300]).unwrap(), 300);
+        let err = d.seek(0.0).unwrap_err();
+        assert_eq!(err.media_kind(), Some(crate::error::MediaErrorKind::Seek));
+        assert_eq!(d.read(&mut got[300..]).unwrap(), 300);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn unseekable_source_error_keeps_the_seek_kind_and_mpd_text() {
+        let err = seek_error(SymphoniaError::SeekError(SeekErrorKind::Unseekable));
+        assert_eq!(err.message(), "Not seekable");
+        assert_eq!(err.media_kind(), Some(crate::error::MediaErrorKind::Seek));
+        assert!(std::error::Error::source(&err).is_some());
+        let other = seek_error(SymphoniaError::SeekError(SeekErrorKind::OutOfRange));
+        assert!(other.message().starts_with("Seek failed"));
+        assert_eq!(other.media_kind(), Some(crate::error::MediaErrorKind::Seek));
+    }
+
+    #[test]
+    fn an_empty_buffer_reads_nothing_and_does_not_end_the_stream() {
+        let mut d = open_wav(800);
+        assert_eq!(d.read(&mut []).unwrap(), 0);
+        assert_eq!(read_all(&mut d).len(), 1600);
+    }
+
+    #[test]
+    fn raw_dsd_reads_are_refused_for_non_dsd_streams() {
+        let mut d = open_wav(800);
+        let mut raw = vec![1u8];
+        let err = d.read_dsd_raw(&mut raw).unwrap_err();
+        assert!(err.message().starts_with("read_dsd_raw requires"));
+        assert!(raw.is_empty());
+        // Not DSD: enabling conversion is a no-op.
+        d.enable_pcm_conversion(44_100).unwrap();
+        assert_eq!(d.sample_rate(), 8000);
+    }
+
+    /// `frames` ADTS frames (AAC-LC, 44.1 kHz, stereo) of `len` bytes with an all-zero payload.
+    fn adts(frames: usize, len: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        for _ in 0..frames {
+            v.extend_from_slice(&[
+                0xFF,
+                0xF1,
+                0x50,
+                0x80 | (len >> 11) as u8 & 3,
+                (len >> 3) as u8,
+                ((len & 7) << 5) as u8 | 0x1F,
+                0xFC,
+            ]);
+            v.resize(v.len() + len - 7, 0);
+        }
+        v
+    }
+
+    #[test]
+    fn a_source_cut_mid_frame_is_reported_as_truncated() {
+        let open = |cut: usize| {
+            let mut bytes = adts(8, 200);
+            bytes.truncate(cut);
+            let mut d = SymphoniaDecoder::open_stream(
+                Cursor::new(bytes),
+                Some("aac"),
+                None,
+                DecoderOptions::default(),
+            )
+            .unwrap();
+            read_all(&mut d);
+            d
+        };
+        // Ends on a frame boundary: a clean end. Mid-frame: the source was cut off.
+        assert!(!open(1000).truncated());
+        let d = open(1111);
+        assert!(d.truncated());
+        assert!(Decoder::truncated(&d));
+    }
+
+    #[test]
+    fn a_format_change_is_signalled_and_never_mixed_into_one_read() {
+        let mut d = open_wav(8000);
+        let mut small = [0.0f32; 10];
+        assert_eq!(d.read(&mut small).unwrap(), 10);
+        assert_eq!(d.format_generation(), 0);
+        // Pretend the output was opened for another rate: the decoder's real format (8 kHz) is
+        // then a change that shows up when the next packet is decoded.
+        d.sample_rate = 1234;
+        let mut big = vec![0.0f32; 20_000];
+        // Only the rest of the already decoded packet (1152 stereo frames - 5 frames).
+        assert_eq!(d.read(&mut big).unwrap(), 2 * 1152 - 10);
+        assert_eq!(d.format_generation(), 0);
+        assert_eq!(d.format().sample_rate, 1234);
+        // The next call announces the change and returns only new-format samples.
+        let n = d.read(&mut big).unwrap();
+        assert!(n > 0);
+        assert_eq!(d.format_generation(), 1);
+        assert_eq!(d.format().sample_rate, 8000);
+        assert_eq!(Decoder::format_generation(&d), 1);
+    }
+
+    #[test]
+    fn an_immediate_format_change_bumps_the_generation_in_the_same_call() {
+        let mut d = open_wav(800);
+        d.channels = Some(1);
+        let mut buf = vec![0.0f32; 64];
+        assert_eq!(d.read(&mut buf).unwrap(), 64);
+        assert_eq!(d.format_generation(), 1);
+        assert_eq!(d.channels(), 2);
+    }
+
+    #[test]
+    fn open_reader_without_a_length_and_open_stream_decode_end_to_end() {
+        let mut d = SymphoniaDecoder::open_reader(
+            Cursor::new(wav(1600)),
+            None,
+            Some("wav"),
+            DecoderOptions::default(),
+        )
+        .unwrap();
+        assert!((d.duration().unwrap() - 0.2).abs() < 1e-6);
+        d.seek(0.1).unwrap();
+        assert_eq!(read_all(&mut d).len(), 2 * 800);
+
+        let mut s = SymphoniaDecoder::open_stream(
+            Cursor::new(wav(1600)),
+            Some("wav"),
+            None,
+            DecoderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read_all(&mut s).len(), 2 * 1600);
+        assert!(!s.truncated());
+    }
+
+    #[test]
+    fn trimmed_frames_are_counted_at_the_output_rate() {
+        let same = tb(44_100);
+        assert_eq!(frames_to_ticks(1105, same, 44_100), 1105);
+        // Implicit HE-AAC: 22.05 kHz time base, 44.1 kHz output; 2048 trimmed output frames
+        // span 1024 ticks.
+        let core = tb(22_050);
+        assert_eq!(frames_to_ticks(2048, core, 44_100), 1024);
+        let pts = Timestamp::new(100);
+        let trim = Duration::new(2048);
+        assert_eq!(
+            valid_start(pts, trim, true, core, 44_100),
+            Timestamp::new(1124)
+        );
+        assert_eq!(
+            valid_start(pts, trim, true, same, 44_100),
+            Timestamp::new(2148)
+        );
+        // Gapless off: nothing was trimmed.
+        assert_eq!(valid_start(pts, trim, false, core, 44_100), pts);
+    }
+
+    fn tb(denom: u32) -> TimeBase {
+        TimeBase::try_new(1, denom).unwrap()
     }
 
     #[test]
@@ -1471,8 +1921,7 @@ mod seek_tests {
             rate,
         )
         .unwrap();
-        let valid_start =
-            Timestamp::new(-312).saturating_add(symphonia::core::units::Duration::new(312));
+        let valid_start = Timestamp::new(-312).saturating_add(Duration::new(312));
         assert_eq!(skip.advance(valid_start, 1024, tb(rate), rate), (0, true));
     }
 
@@ -1511,7 +1960,7 @@ mod seek_tests {
     fn ns_media_info(secs: u64) -> MediaInfo {
         let mut mi = MediaInfo::new();
         mi.with_time_base(TimeBase::try_new(1, 1_000_000_000).unwrap());
-        mi.with_duration(symphonia::core::units::Duration::new(secs * 1_000_000_000));
+        mi.with_duration(Duration::new(secs * 1_000_000_000));
         mi
     }
 
@@ -1528,7 +1977,7 @@ mod seek_tests {
         // Single-link Ogg: media info mirrors the track (sample-rate timebase).
         let mut mi = MediaInfo::new();
         mi.with_time_base(TimeBase::try_new(1, 48_000).unwrap());
-        mi.with_duration(symphonia::core::units::Duration::new(48_000));
+        mi.with_duration(Duration::new(48_000));
         assert!(chain_duration_secs(FORMAT_ID_OGG, &mi).is_none());
         assert!(chain_duration_secs(FORMAT_ID_OGG, &MediaInfo::new()).is_none());
     }

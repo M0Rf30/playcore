@@ -23,19 +23,24 @@ pub const CROSSFADE_MIN_TOTAL_SECS: u64 = 20;
 /// the song must be at least [`CROSSFADE_MIN_TOTAL_SECS`] long, and the
 /// crossfade window must fit strictly within it. `total_samples` and
 /// `cf_window` are both interleaved sample counts at `samples_per_second`.
+///
+/// Only the *current* song is checked; the caller must also make sure the
+/// window (e.g. a MixRamp overlap) fits the incoming song.
 #[must_use]
 pub fn can_cross_fade_song(total_samples: u64, cf_window: u64, samples_per_second: u64) -> bool {
-    let min_total_samples = CROSSFADE_MIN_TOTAL_SECS * samples_per_second;
+    let min_total_samples = CROSSFADE_MIN_TOTAL_SECS.saturating_mul(samples_per_second);
     total_samples >= min_total_samples && cf_window < total_samples
 }
 
 /// Equal-power (constant-power) crossfade gains for a normalised `progress`
 /// in `0.0..=1.0`. Returns `(fade_out, fade_in)`.
 ///
-/// Equal-power keeps the *summed power* of the two streams roughly constant
-/// across the fade (no perceived dip in the middle), which is why it is the
-/// standard choice for music crossfades: `out = cos(p·π/2)`, `in = sin(p·π/2)`.
-/// At `p = 0.5` both gains are ≈0.707 (−3 dB).
+/// `out = cos(p·π/2)`, `in = sin(p·π/2)`, so `out² + in² = 1`: the summed
+/// power stays constant across the fade for *uncorrelated* material (the usual
+/// case for two different tracks), with no perceived dip in the middle. At
+/// `p = 0.5` both gains are ≈0.707 (−3 dB). For fully *correlated* material
+/// (the same signal on both sides) the amplitudes add instead and the mix
+/// swells by up to +3 dB at mid-fade.
 #[must_use]
 pub fn equal_power_gains(progress: f32) -> (f32, f32) {
     let p = progress.clamp(0.0, 1.0);
@@ -45,8 +50,10 @@ pub fn equal_power_gains(progress: f32) -> (f32, f32) {
 
 /// Linear crossfade gains for `progress` in `0.0..=1.0`: `(1 - p, p)`.
 ///
-/// Linear sums to constant *amplitude* (not power), so correlated material can
-/// dip ~−6 dB mid-fade; prefer [`equal_power_gains`] for music.
+/// Linear sums to constant *amplitude* (not power): correlated material stays
+/// at unity throughout, but uncorrelated material (two different tracks) dips
+/// by about −3 dB in power at mid-fade (`0.5² + 0.5² = 0.5`). Prefer
+/// [`equal_power_gains`] for music.
 #[must_use]
 pub fn linear_gains(progress: f32) -> (f32, f32) {
     let p = progress.clamp(0.0, 1.0);
@@ -64,10 +71,50 @@ pub fn crossfade_window_samples(sample_rate: u32, channels: u8, seconds: u32) ->
 /// `dest[i] = dest[i] * dest_gain + src[i] * src_gain`, over the overlapping
 /// prefix (`min(dest.len(), src.len())`). Used to overlap the fading-out tail
 /// of one track with the fading-in head of the next.
+///
+/// The gains are constant for the whole call, so calling this once per large
+/// chunk with a single progress value steps the gain (audible zipper noise);
+/// use [`mix_ramp_into`] to ramp the gains per frame. `dest[src.len()..]` is
+/// left untouched, i.e. at full gain, with no fade applied.
 pub fn mix_into(dest: &mut [f32], src: &[f32], dest_gain: f32, src_gain: f32) {
     let n = dest.len().min(src.len());
     for i in 0..n {
         dest[i] = dest[i] * dest_gain + src[i] * src_gain;
+    }
+}
+
+/// Mix `src` into `dest` in place while the crossfade progress advances
+/// linearly from `p0` (at the first frame) to `p1` (just past the last mixed
+/// frame), recomputing the gain pair per *frame* with `gains` (for example
+/// [`equal_power_gains`] or [`linear_gains`]); every channel of a frame shares
+/// its gains, so there is no zipper noise. Mixes the whole frames of the
+/// overlapping prefix (`min(dest.len(), src.len())` rounded down to a multiple
+/// of `channels`); anything beyond is left untouched. `channels == 0` is a no-op.
+pub fn mix_ramp_into(
+    dest: &mut [f32],
+    src: &[f32],
+    p0: f32,
+    p1: f32,
+    channels: usize,
+    gains: fn(f32) -> (f32, f32),
+) {
+    if channels == 0 {
+        return;
+    }
+    let frames = dest.len().min(src.len()) / channels;
+    if frames == 0 {
+        return;
+    }
+    let step = (p1 - p0) / frames as f32;
+    for (i, (d, s)) in dest
+        .chunks_exact_mut(channels)
+        .zip(src.chunks_exact(channels))
+        .enumerate()
+    {
+        let (dg, sg) = gains(p0 + step * i as f32);
+        for (d, s) in d.iter_mut().zip(s) {
+            *d = *d * dg + *s * sg;
+        }
     }
 }
 
@@ -86,10 +133,15 @@ pub fn mixramp_db_to_gain(db: f32) -> f32 {
 /// `"<db> <sec>;<db> <sec>;..."` (dB values monotonically increasing) and
 /// return the time in seconds at which the level crosses `required_db`.
 ///
-/// Returns `None` when the required level is above all entries, or on any
-/// parse failure (MPD returns −1; we use `None` so callers fall back cleanly).
+/// Returns `None` when the required level is above all entries, on any parse
+/// failure, or when `required_db` or any entry is not finite (tags are
+/// file-controlled and `f32::parse` accepts `nan`/`inf`). MPD returns −1; we
+/// use `None` so callers fall back cleanly.
 #[must_use]
 pub fn mixramp_interpolate(ramp_list: &str, required_db: f32) -> Option<f32> {
+    if !required_db.is_finite() {
+        return None;
+    }
     let mut last_db: f32 = 0.0;
     let mut last_dur: f32 = 0.0;
     let mut has_last = false;
@@ -102,6 +154,9 @@ pub fn mixramp_interpolate(ramp_list: &str, required_db: f32) -> Option<f32> {
         let (db_str, dur_str) = entry.split_once(' ')?;
         let db: f32 = db_str.trim().parse().ok()?;
         let dur: f32 = dur_str.trim().parse().ok()?;
+        if !db.is_finite() || !dur.is_finite() {
+            return None;
+        }
 
         if db == required_db {
             return Some(dur);
@@ -124,6 +179,10 @@ pub fn mixramp_interpolate(ramp_list: &str, required_db: f32) -> Option<f32> {
     None
 }
 
+/// Longest MixRamp overlap accepted by [`mixramp_overlap_seconds`]; a bogus tag
+/// must not request an absurd window.
+pub const MAX_MIXRAMP_OVERLAP_SECS: f32 = 60.0;
+
 /// Compute the MixRamp crossfade overlap window in seconds, or `None` to fall
 /// back to a time-based crossfade.
 ///
@@ -131,6 +190,10 @@ pub fn mixramp_interpolate(ramp_list: &str, required_db: f32) -> Option<f32> {
 /// * `cur_end`    — the outgoing track's `MIXRAMP_END` tag value.
 /// * `*_rg_db`   — ReplayGain dB already applied to each respective track.
 /// * `delay`     — extra silence gap from `mixrampdelay` (seconds).
+///
+/// Returns `None` if any numeric input is not finite or the resulting overlap
+/// exceeds [`MAX_MIXRAMP_OVERLAP_SECS`]. The incoming track's length is not
+/// known here: the caller must still check that the window fits it.
 #[must_use]
 pub fn mixramp_overlap_seconds(
     next_start: Option<&str>,
@@ -140,6 +203,13 @@ pub fn mixramp_overlap_seconds(
     next_rg_db: f32,
     delay: f32,
 ) -> Option<f32> {
+    if !(mixramp_db.is_finite()
+        && cur_rg_db.is_finite()
+        && next_rg_db.is_finite()
+        && delay.is_finite())
+    {
+        return None;
+    }
     let (ns, ce) = (next_start?, cur_end?);
     let oc = mixramp_interpolate(ns, mixramp_db - next_rg_db)?;
     let op = mixramp_interpolate(ce, mixramp_db - cur_rg_db)?;
@@ -147,7 +217,7 @@ pub fn mixramp_overlap_seconds(
         return None;
     }
     let overlap = oc + op;
-    if delay <= overlap {
+    if overlap.is_finite() && delay <= overlap && overlap - delay <= MAX_MIXRAMP_OVERLAP_SECS {
         Some(overlap - delay)
     } else {
         None
@@ -155,9 +225,18 @@ pub fn mixramp_overlap_seconds(
 }
 
 /// Interleaved-sample count for a fractional-seconds window.
+///
+/// The window is a whole number of frames (rounded to the nearest frame), so
+/// it is always a multiple of `channels`. Negative or non-finite `seconds`
+/// yield 0; the product saturates instead of overflowing, so callers that size
+/// buffers from it must clamp `seconds` first.
 #[must_use]
 pub fn window_samples_secs(sample_rate: u32, channels: u8, seconds: f32) -> usize {
-    ((sample_rate as f32 * channels as f32 * seconds).max(0.0)) as usize
+    if !seconds.is_finite() {
+        return 0;
+    }
+    let frames = (f64::from(sample_rate) * f64::from(seconds.max(0.0))).round() as usize;
+    frames.saturating_mul(usize::from(channels))
 }
 
 #[cfg(test)]
@@ -313,6 +392,81 @@ mod tests {
         assert_eq!(window_samples_secs(44100, 2, 0.5), 44100);
         // Negative seconds → 0
         assert_eq!(window_samples_secs(44100, 2, -1.0), 0);
+    }
+
+    #[test]
+    fn window_samples_is_frame_aligned() {
+        // 44100 * 2 * (1/3) = 29400 exactly; truncating the f32 product gave an odd count.
+        let w = window_samples_secs(44100, 2, 1.0 / 3.0);
+        assert_eq!(w, 29_400);
+        for (sr, ch, secs) in [
+            (44100u32, 2u8, 0.7f32),
+            (48000, 6, 0.123),
+            (192_000, 8, 11.0),
+        ] {
+            assert_eq!(window_samples_secs(sr, ch, secs) % usize::from(ch), 0);
+        }
+        // Above 2^24 samples an f32 product is no longer exact.
+        assert_eq!(window_samples_secs(192_000, 8, 11.0), 192_000 * 8 * 11);
+        assert_eq!(window_samples_secs(44100, 2, f32::NAN), 0);
+        assert_eq!(window_samples_secs(44100, 2, f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn mixramp_rejects_non_finite_input() {
+        assert_eq!(mixramp_interpolate("-10 1.0;-5 2.0", f32::NAN), None);
+        assert_eq!(mixramp_interpolate("-10 1.0;-5 2.0", f32::INFINITY), None);
+        assert_eq!(mixramp_interpolate("nan 1.0;-5 2.0", -7.0), None);
+        assert_eq!(mixramp_interpolate("-10 inf;-5 2.0", -7.0), None);
+        assert_eq!(mixramp_interpolate("-10 1.0;inf 2.0", -7.0), None);
+    }
+
+    #[test]
+    fn overlap_rejects_non_finite_and_huge() {
+        let ok = "-20 0.0;-15 2.0";
+        assert!(mixramp_overlap_seconds(Some(ok), Some(ok), -17.0, 0.0, 0.0, 0.0).is_some());
+        assert_eq!(
+            mixramp_overlap_seconds(Some(ok), Some(ok), f32::NAN, 0.0, 0.0, 0.0),
+            None
+        );
+        assert_eq!(
+            mixramp_overlap_seconds(Some(ok), Some(ok), -17.0, f32::NAN, 0.0, 0.0),
+            None
+        );
+        assert_eq!(
+            mixramp_overlap_seconds(Some(ok), Some(ok), -17.0, 0.0, 0.0, f32::NAN),
+            None
+        );
+        let huge = "-20 0.0;-15 1e30";
+        assert_eq!(
+            mixramp_overlap_seconds(Some(huge), Some(ok), -17.0, 0.0, 0.0, 0.0),
+            None
+        );
+        let inf = "-20 0.0;-15 1e38";
+        assert_eq!(
+            mixramp_overlap_seconds(Some(inf), Some(inf), -17.0, 0.0, 0.0, 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn mix_ramp_ramps_per_frame_and_keeps_channels() {
+        // Fade out a constant 1.0 dest into silent src with a linear curve.
+        let mut dest = vec![1.0f32; 8]; // 4 stereo frames
+        let src = vec![0.0f32; 8];
+        mix_ramp_into(&mut dest, &src, 0.0, 1.0, 2, linear_gains);
+        let expect = [1.0f32, 0.75, 0.5, 0.25];
+        for (f, e) in expect.iter().enumerate() {
+            assert!(
+                close(dest[f * 2], *e) && close(dest[f * 2 + 1], *e),
+                "frame {f}"
+            );
+        }
+        // Whole frames only: a trailing partial frame is untouched.
+        let mut dest = vec![1.0f32; 5];
+        mix_ramp_into(&mut dest, &[0.0; 5], 1.0, 1.0, 2, linear_gains);
+        assert_eq!(dest, [0.0, 0.0, 0.0, 0.0, 1.0]);
+        mix_ramp_into(&mut dest, &[0.0; 5], 0.0, 1.0, 0, linear_gains);
     }
 
     #[test]

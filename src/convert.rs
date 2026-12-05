@@ -3,9 +3,10 @@
 //! Sample format conversion utilities, the real-time sample queue and the click-free gain ramp
 //! shared by audio output backends.
 
-use crate::control::OutputControl;
+use crate::control::{MAX_GAIN, OutputControl};
+use crate::dsd::{DOP_IDLE_BYTE, DOP_MARKER_1, dop_word, next_dop_marker};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, SyncSender};
 
 /// Convert f32 samples to s16le bytes, writing into the provided buffer.
 /// The buffer is cleared and filled with the converted bytes.
@@ -26,19 +27,41 @@ pub fn samples_to_s16le(samples: &[f32]) -> Vec<u8> {
     buf
 }
 
-/// Clamp and scale a single f32 sample to `i16` range.
+/// Clamp, scale and round a single f32 sample to `i16` range (`±i16::MAX`).
+///
+/// Rounds to nearest rather than truncating toward zero, so quiet material has no
+/// ±1 LSB dead zone. No dither is applied. `NaN` maps to 0.
 #[inline]
 pub fn f32_to_i16(val: f32) -> i16 {
-    (val.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+    (val.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
 }
 
-/// Clamp and scale a single f32 sample to `i32` range.
+/// Clamp, scale and round a single f32 sample to `i32` range (`±i32::MAX`).
 ///
 /// Scaled in `f64`: `i32::MAX` is not representable in `f32`, so an `f32` multiply would round
-/// full scale up to 2^31 and rely on the saturating cast.
+/// full scale up to 2^31 and rely on the saturating cast. `NaN` maps to 0.
 #[inline]
 pub fn f32_to_i32(val: f32) -> i32 {
-    (f64::from(val.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32
+    (f64::from(val.clamp(-1.0, 1.0)) * f64::from(i32::MAX)).round() as i32
+}
+
+/// Largest positive 24-bit signed sample value.
+pub const I24_MAX: i32 = 0x007F_FFFF;
+
+/// Clamp, scale and round a single f32 sample to the signed 24-bit range
+/// (`±`[`I24_MAX`]), returned sign-extended in an `i32`. `NaN` maps to 0.
+///
+/// Use [`i24_to_le_bytes`] to pack the result for a packed 24-bit (`S24_3LE`) device.
+#[inline]
+pub fn f32_to_i24(val: f32) -> i32 {
+    (f64::from(val.clamp(-1.0, 1.0)) * f64::from(I24_MAX)).round() as i32
+}
+
+/// The three little-endian bytes of the low 24 bits of `val` (packed `S24_3LE`).
+#[inline]
+pub fn i24_to_le_bytes(val: i32) -> [u8; 3] {
+    let b = val.to_le_bytes();
+    [b[0], b[1], b[2]]
 }
 
 /// Linear amplitude factor of a gain in decibels (replay gain).
@@ -52,7 +75,9 @@ pub fn db_to_linear(db: f32) -> f32 {
 ///
 /// Every backend's real-time callback compares this against the live
 /// generation and drops the chunk (or the still-unconsumed tail of it) the
-/// instant they diverge, rather than playing out stale audio.
+/// instant it is OLDER than the live generation, rather than playing out
+/// stale audio. A chunk tagged with a generation newer than the one the
+/// callback last observed (a flush racing the callback) is kept.
 pub struct Chunk<T> {
     pub generation: u64,
     pub samples: Vec<T>,
@@ -67,6 +92,16 @@ impl<T> Chunk<T> {
     }
 }
 
+/// DoP idle state of a [`SampleBuffer`]: marker-alternating `0x69` payload.
+struct DopSilence<T> {
+    /// Marker byte of the next silent frame.
+    next_marker: u8,
+    /// Channels already emitted of the current silent frame.
+    phase: usize,
+    to_word: fn(T) -> i32,
+    from_word: fn(i32) -> T,
+}
+
 /// A bounded sample buffer fed from a `SyncSender`/`Receiver` channel,
 /// pause- and flush-generation-aware via a shared [`OutputControl`].
 ///
@@ -76,14 +111,22 @@ impl<T> Chunk<T> {
 /// * **Pause**: while `control.is_paused()`, [`Self::next_sample`] returns
 ///   silence WITHOUT touching the current buffer position or draining the
 ///   channel — so resume continues exactly where audio stopped, matching MPD.
+///   The cut to silence (and back) is immediate: this type does NOT ramp,
+///   so a pause or resume mid-waveform can click. Callers that need a
+///   click-free pause should fade in the f32 domain (see [`GainRamp`]) before
+///   handing samples to the buffer. A DoP stream cannot be faded at all
+///   (the DSD bits must stay exact), see [`SampleBuffer::with_dop_silence`].
 /// * **Flush**: every sample compares the in-hand buffer's generation (and
 ///   any freshly-received chunk's generation) against `control.generation()`;
-///   a stale buffer is dropped instantly (not played to its end) and stale
-///   queued chunks are skipped without stalling.
+///   a buffer older than the live generation is dropped instantly (not played
+///   to its end) and stale queued chunks are skipped without stalling.
 /// * **Accounting**: every real (non-silence, non-paused) sample advances a
 ///   frame counter; once a full frame (all channels) has been emitted,
 ///   `control.played_frames()` is incremented — the basis for audible-elapsed
 ///   reporting.
+/// * **Real-time safety**: spent chunk `Vec`s are never freed on the audio
+///   thread when a recycler is attached ([`Self::with_recycler`]); without
+///   one they are dropped (freed) in [`Self::next_sample`].
 pub struct SampleBuffer<T> {
     rx: Receiver<Chunk<T>>,
     control: Arc<OutputControl>,
@@ -92,12 +135,14 @@ pub struct SampleBuffer<T> {
     pos: usize,
     channels: usize,
     frame_phase: usize,
+    recycle: Option<SyncSender<Vec<T>>>,
+    dop: Option<DopSilence<T>>,
 }
 
 impl<T: Default + Copy> SampleBuffer<T> {
     /// Create a new buffer backed by the receiving end of a `sync_channel`.
     /// `channels` is used only to turn consumed samples into played FRAMES
-    /// for `control.played_frames()` accounting.
+    /// for `control.played_frames()` accounting (and DoP silence framing).
     pub fn new(rx: Receiver<Chunk<T>>, control: Arc<OutputControl>, channels: usize) -> Self {
         Self {
             rx,
@@ -107,13 +152,65 @@ impl<T: Default + Copy> SampleBuffer<T> {
             pos: 0,
             channels: channels.max(1),
             frame_phase: 0,
+            recycle: None,
+            dop: None,
+        }
+    }
+
+    /// Hand every spent chunk `Vec` (cleared, capacity retained) back to the
+    /// producer through `recycle` instead of freeing it on the real-time
+    /// thread. The hand-back uses `try_send`: if the recycle channel is full
+    /// or closed the `Vec` is dropped, so size the channel to the number of
+    /// chunks in flight (queue depth plus a couple).
+    #[must_use]
+    pub fn with_recycler(mut self, recycle: SyncSender<Vec<T>>) -> Self {
+        self.recycle = Some(recycle);
+        self
+    }
+
+    #[inline]
+    fn recycle(&self, mut spent: Vec<T>) {
+        if spent.capacity() == 0 {
+            return;
+        }
+        if let Some(tx) = &self.recycle {
+            spent.clear();
+            // Full / disconnected: the Vec comes back in the error and is dropped.
+            let _ = tx.try_send(spent);
+        }
+    }
+
+    #[inline]
+    fn install(&mut self, chunk: Chunk<T>) {
+        let old = std::mem::replace(&mut self.buffer, chunk.samples);
+        self.recycle(old);
+        self.buffer_generation = chunk.generation;
+        self.pos = 0;
+    }
+
+    /// The value returned while paused or on underrun: `T::default()`, or an
+    /// idle DoP word when [`Self::with_dop_silence`] was applied.
+    #[inline]
+    fn silence(&mut self) -> T {
+        match &mut self.dop {
+            None => T::default(),
+            Some(d) => {
+                let word = dop_word(d.next_marker, DOP_IDLE_BYTE, DOP_IDLE_BYTE);
+                d.phase += 1;
+                if d.phase >= self.channels {
+                    d.phase = 0;
+                    d.next_marker = next_dop_marker(d.next_marker);
+                }
+                (d.from_word)(word)
+            }
         }
     }
 
     /// Return the next sample, refilling from the channel when the current
-    /// chunk is exhausted. Returns `T::default()` (silence) while paused, on
-    /// underrun, or immediately after dropping a stale-generation chunk with
-    /// nothing fresh yet queued.
+    /// chunk is exhausted. Returns silence (`T::default()`, or idle DoP words
+    /// with [`Self::with_dop_silence`]) while paused, on underrun, or
+    /// immediately after dropping a stale-generation chunk with nothing fresh
+    /// yet queued.
     #[inline]
     pub fn next_sample(&mut self) -> T {
         let generation = self.control.generation();
@@ -126,9 +223,11 @@ impl<T: Default + Copy> SampleBuffer<T> {
         // never resumes to let the normal drain-at-playback-rate run) would
         // leave upstream `SyncSender::send` calls blocked forever waiting
         // for room that a permanently-silent, non-draining pause would
-        // never free.
-        if self.pos < self.buffer.len() && self.buffer_generation != generation {
+        // never free. The dropped tail may end mid-frame; restart frame
+        // accounting so later frame boundaries stay aligned.
+        if self.pos < self.buffer.len() && self.buffer_generation < generation {
             self.pos = self.buffer.len();
+            self.frame_phase = 0;
         }
 
         if self.control.is_paused() {
@@ -140,41 +239,39 @@ impl<T: Default + Copy> SampleBuffer<T> {
             // pipeline even without a resume in between — see above.
             while self.pos >= self.buffer.len() {
                 match self.rx.try_recv() {
-                    Ok(chunk) if chunk.generation != generation => continue,
+                    Ok(chunk) if chunk.generation < generation => self.recycle(chunk.samples),
                     Ok(chunk) => {
                         // A current-generation chunk arrived while paused:
                         // take it out of the channel (freeing a slot) but do
                         // NOT consume any of it — held at position 0 until
                         // resume.
-                        self.buffer = chunk.samples;
-                        self.buffer_generation = chunk.generation;
-                        self.pos = 0;
+                        self.install(chunk);
                         break;
                     }
                     Err(_) => break, // nothing queued right now
                 }
             }
-            return T::default();
+            return self.silence();
         }
 
         while self.pos >= self.buffer.len() {
             match self.rx.try_recv() {
-                Ok(chunk) => {
-                    if chunk.generation != generation {
-                        // Stale chunk queued before the flush: drop and
-                        // keep looking without stalling the callback.
-                        continue;
-                    }
-                    self.buffer = chunk.samples;
-                    self.buffer_generation = chunk.generation;
-                    self.pos = 0;
-                }
-                Err(_) => return T::default(), // underrun -> silence
+                // Stale chunk queued before the flush: drop and keep
+                // looking without stalling the callback.
+                Ok(chunk) if chunk.generation < generation => self.recycle(chunk.samples),
+                Ok(chunk) => self.install(chunk),
+                Err(_) => return self.silence(), // underrun -> silence
             }
         }
 
         let val = self.buffer[self.pos];
         self.pos += 1;
+
+        if let Some(d) = &mut self.dop {
+            // Keep the idle marker alternating seamlessly after real audio.
+            d.next_marker = next_dop_marker(((d.to_word)(val) >> 24) as u8);
+            d.phase = 0;
+        }
 
         self.frame_phase += 1;
         if self.frame_phase >= self.channels {
@@ -183,6 +280,25 @@ impl<T: Default + Copy> SampleBuffer<T> {
         }
 
         val
+    }
+}
+
+impl SampleBuffer<i32> {
+    /// Carry a DoP stream: pause and underrun emit DoP idle frames (the
+    /// `0x69` DSD idle pattern under an alternating `0x05`/`0xFA` marker, one
+    /// marker per frame of all channels) instead of all-zero words, so the DAC
+    /// stays locked to DSD. The marker phase continues from the last real
+    /// frame played. After silence the real stream resumes with the
+    /// producer's own marker phase, which can break alternation for a frame.
+    #[must_use]
+    pub fn with_dop_silence(mut self) -> Self {
+        self.dop = Some(DopSilence {
+            next_marker: DOP_MARKER_1,
+            phase: 0,
+            to_word: |s| s,
+            from_word: |w| w,
+        });
+        self
     }
 }
 
@@ -201,12 +317,20 @@ const RAMP_MS: f32 = 5.0;
 
 impl GainRamp {
     /// `sample_rate` is the output device rate; `channels` the interleaved
-    /// channel count (the ramp step is expressed per interleaved sample).
-    pub fn new(sample_rate: u32, channels: usize) -> Self {
+    /// channel count (the ramp step is expressed per interleaved sample);
+    /// `initial_gain` the gain to start at — pass the live
+    /// [`OutputControl::gain`] so a stream opened at a low volume does not
+    /// start at full scale and ramp down.
+    pub fn new(sample_rate: u32, channels: usize, initial_gain: f32) -> Self {
         let frames = (sample_rate.max(1) as f32) * (RAMP_MS / 1000.0);
         let interleaved = (frames * channels.max(1) as f32).max(1.0);
+        let current = if initial_gain.is_finite() {
+            initial_gain.clamp(0.0, MAX_GAIN)
+        } else {
+            1.0
+        };
         Self {
-            current: 1.0,
+            current,
             step: 1.0 / interleaved,
         }
     }
@@ -446,7 +570,7 @@ mod tests {
 
     #[test]
     fn gain_ramp_reaches_target_and_applies_multiplicatively() {
-        let mut ramp = GainRamp::new(1000, 1); // 1000 Hz -> 5 samples to ramp
+        let mut ramp = GainRamp::new(1000, 1, 1.0); // 1000 Hz -> 5 samples to ramp
         let mut out = 0.0;
         for _ in 0..100 {
             out = ramp.apply(1.0, 0.5);
@@ -459,11 +583,215 @@ mod tests {
 
     #[test]
     fn gain_ramp_does_not_jump_instantly() {
-        let mut ramp = GainRamp::new(48_000, 2); // long ramp in sample terms
+        let mut ramp = GainRamp::new(48_000, 2, 1.0); // long ramp in sample terms
         let first = ramp.apply(1.0, 0.0);
         assert!(
             first > 0.9,
             "gain must not jump to the target on the very first sample (got {first})"
         );
+    }
+
+    #[test]
+    fn gain_ramp_starts_at_initial_gain() {
+        let mut ramp = GainRamp::new(48_000, 2, 0.1);
+        assert_eq!(
+            ramp.apply(1.0, 0.1),
+            0.1,
+            "a stream opened at gain 0.1 must not start at full scale"
+        );
+        // Non-finite initial gain falls back to unity rather than poisoning the ramp.
+        let mut ramp = GainRamp::new(48_000, 2, f32::NAN);
+        assert_eq!(ramp.apply(1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn gain_ramp_slope_and_timing() {
+        // 1000 Hz mono: RAMP_MS 5 ms -> 5 interleaved samples for a full 0..1 swing.
+        let mut ramp = GainRamp::new(1000, 1, 1.0);
+        let out: Vec<f32> = (0..6).map(|_| ramp.apply(1.0, 0.0)).collect();
+        let expect = [0.8, 0.6, 0.4, 0.2, 0.0, 0.0];
+        for (o, e) in out.iter().zip(expect) {
+            assert!((o - e).abs() < 1e-5, "got {out:?}");
+        }
+        // Stereo doubles the number of interleaved samples per ramp.
+        let mut ramp = GainRamp::new(1000, 2, 0.0);
+        let out: Vec<f32> = (0..10).map(|_| ramp.apply(1.0, 1.0)).collect();
+        assert!((out[4] - 0.5).abs() < 1e-5, "got {out:?}");
+        assert!((out[9] - 1.0).abs() < 1e-5, "got {out:?}");
+    }
+
+    // ── Conversion rounding ──────────────────────────────────────────────
+
+    #[test]
+    fn integer_conversions_round_to_nearest() {
+        // 0.6 LSB: truncation would give 0 / 32766 / -0.
+        assert_eq!(f32_to_i16(0.6 / 32767.0), 1);
+        assert_eq!(f32_to_i16(-0.6 / 32767.0), -1);
+        assert_eq!(f32_to_i16(0.4 / 32767.0), 0);
+        assert_eq!(f32_to_i16(0.99999), i16::MAX);
+        assert_eq!(f32_to_i16(-0.99999), -i16::MAX);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+
+        assert_eq!(f32_to_i32(0.4 / 2147483648.0), 0);
+        assert_eq!(f32_to_i32(0.6 / 2147483648.0), 1);
+        assert_eq!(f32_to_i32(-0.6 / 2147483648.0), -1);
+        assert_eq!(f32_to_i32(1.0), i32::MAX);
+        assert_eq!(f32_to_i32(f32::NAN), 0);
+    }
+
+    #[test]
+    fn i24_conversion_range_and_packing() {
+        assert_eq!(f32_to_i24(0.0), 0);
+        assert_eq!(f32_to_i24(1.0), I24_MAX);
+        assert_eq!(f32_to_i24(-1.0), -I24_MAX);
+        assert_eq!(f32_to_i24(3.0), I24_MAX);
+        assert_eq!(f32_to_i24(0.6 / I24_MAX as f32), 1);
+        assert_eq!(f32_to_i24(f32::NAN), 0);
+        assert_eq!(i24_to_le_bytes(I24_MAX), [0xFF, 0xFF, 0x7F]);
+        assert_eq!(i24_to_le_bytes(-1), [0xFF, 0xFF, 0xFF]);
+        assert_eq!(i24_to_le_bytes(0x0012_3456), [0x56, 0x34, 0x12]);
+    }
+
+    // ── Generation semantics ─────────────────────────────────────────────
+
+    /// A chunk tagged with a generation newer than the one the callback
+    /// loaded (flush racing the callback) must be kept, not treated as stale.
+    #[test]
+    fn newer_generation_chunk_is_not_dropped() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(2);
+        let ctl = control();
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 1);
+
+        tx.send(Chunk::new(7, vec![4.0, 5.0])).unwrap();
+        assert_eq!(ctl.generation(), 0);
+        assert_eq!(buf.next_sample(), 4.0);
+        assert_eq!(buf.next_sample(), 5.0);
+
+        // Also while paused: the newer chunk is held, then played on resume.
+        tx.send(Chunk::new(9, vec![6.0])).unwrap();
+        ctl.set_paused(true);
+        assert_eq!(buf.next_sample(), 0.0);
+        ctl.set_paused(false);
+        assert_eq!(buf.next_sample(), 6.0);
+    }
+
+    /// Dropping a mid-frame tail on flush restarts frame accounting.
+    #[test]
+    fn flush_mid_frame_resets_frame_phase() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(2);
+        let ctl = control();
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 2);
+
+        tx.send(Chunk::new(0, vec![1.0, 2.0, 3.0, 4.0])).unwrap();
+        assert_eq!(buf.next_sample(), 1.0); // half a frame
+
+        ctl.flush();
+        tx.send(Chunk::new(1, vec![7.0, 8.0])).unwrap();
+        assert_eq!(buf.next_sample(), 7.0);
+        assert_eq!(
+            ctl.played_frames(),
+            0,
+            "first sample of a fresh stereo frame must not complete a frame"
+        );
+        assert_eq!(buf.next_sample(), 8.0);
+        assert_eq!(ctl.played_frames(), 1);
+    }
+
+    // ── Recycling ────────────────────────────────────────────────────────
+
+    #[test]
+    fn spent_and_stale_vecs_are_returned_to_the_producer() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        let (rtx, rrx) = sync_channel::<Vec<f32>>(4);
+        let ctl = control();
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 1).with_recycler(rtx);
+
+        let mut first = Vec::with_capacity(16);
+        first.extend([1.0, 2.0]);
+        tx.send(Chunk::new(0, first)).unwrap();
+        tx.send(Chunk::new(0, vec![3.0])).unwrap();
+        assert_eq!(buf.next_sample(), 1.0);
+        assert_eq!(buf.next_sample(), 2.0);
+        assert!(rrx.try_recv().is_err(), "nothing spent yet");
+        // Exhausting the first chunk recycles it on refill.
+        assert_eq!(buf.next_sample(), 3.0);
+        let back = rrx.try_recv().expect("spent Vec handed back");
+        assert!(back.is_empty());
+        assert!(back.capacity() >= 16);
+
+        // A stale queued chunk is recycled rather than freed in the callback.
+        ctl.flush();
+        tx.send(Chunk::new(0, vec![9.0; 8])).unwrap();
+        tx.send(Chunk::new(1, vec![5.0])).unwrap();
+        assert_eq!(buf.next_sample(), 5.0);
+        let mut got = 0;
+        while let Ok(v) = rrx.try_recv() {
+            assert!(v.is_empty());
+            got += 1;
+        }
+        assert_eq!(got, 2, "stale queued chunk and the spent in-hand chunk");
+    }
+
+    #[test]
+    fn full_recycle_channel_does_not_block_or_panic() {
+        let (tx, rx) = sync_channel::<Chunk<f32>>(4);
+        let (rtx, rrx) = sync_channel::<Vec<f32>>(1);
+        let mut buf = SampleBuffer::new(rx, control(), 1).with_recycler(rtx);
+        for i in 0..4 {
+            tx.send(Chunk::new(0, vec![i as f32])).unwrap();
+        }
+        for i in 0..4 {
+            assert_eq!(buf.next_sample(), i as f32);
+        }
+        assert_eq!(rrx.try_iter().count(), 1);
+    }
+
+    // ── DoP silence ──────────────────────────────────────────────────────
+
+    fn marker(word: i32) -> u8 {
+        (word >> 24) as u8
+    }
+
+    #[test]
+    fn dop_silence_alternates_marker_per_frame_with_idle_payload() {
+        let (_tx, rx) = sync_channel::<Chunk<i32>>(1);
+        let mut buf = SampleBuffer::new(rx, control(), 2).with_dop_silence();
+        let words: Vec<i32> = (0..8).map(|_| buf.next_sample()).collect();
+        let markers: Vec<u8> = words.iter().map(|&w| marker(w)).collect();
+        assert_eq!(markers, [0x05, 0x05, 0xFA, 0xFA, 0x05, 0x05, 0xFA, 0xFA]);
+        for w in words {
+            assert_eq!((w >> 16) & 0xFF, 0x69);
+            assert_eq!((w >> 8) & 0xFF, 0x69);
+            assert_eq!(w & 0xFF, 0);
+        }
+    }
+
+    #[test]
+    fn dop_silence_continues_marker_phase_after_real_audio_and_while_paused() {
+        let (tx, rx) = sync_channel::<Chunk<i32>>(2);
+        let ctl = control();
+        let mut buf = SampleBuffer::new(rx, Arc::clone(&ctl), 1).with_dop_silence();
+        let real = |m: u8| (i32::from(m) << 24) | (0x12 << 16) | (0x34 << 8);
+        let real_a = (0xFAu32 << 24) as i32 | (0x12 << 16) | (0x34 << 8);
+        tx.send(Chunk::new(0, vec![real(0x05), real_a])).unwrap();
+        assert_eq!(buf.next_sample(), real(0x05));
+        assert_eq!(buf.next_sample(), real_a);
+        // Underrun: last real marker was 0xFA, idle continues with 0x05.
+        assert_eq!(marker(buf.next_sample()), 0x05);
+        assert_eq!(marker(buf.next_sample()), 0xFA);
+
+        // Pause also emits idle DoP, not zeros.
+        ctl.set_paused(true);
+        let w = buf.next_sample();
+        assert_ne!(w, 0);
+        assert_eq!(marker(w), 0x05);
+        assert_eq!((w >> 16) & 0xFF, 0x69);
+    }
+
+    #[test]
+    fn plain_i32_silence_stays_zero() {
+        let (_tx, rx) = sync_channel::<Chunk<i32>>(1);
+        let mut buf: SampleBuffer<i32> = SampleBuffer::new(rx, control(), 2);
+        assert_eq!(buf.next_sample(), 0);
     }
 }
