@@ -108,7 +108,7 @@ struct PauseFade<T> {
     /// Ramp position in frames, `0..=frames`; the gain is `pos / frames`, so
     /// both ends are exactly silent / unity with no float drift.
     pos: u32,
-    /// Frames in a full 0..1 swing ([`RAMP_MS`]).
+    /// Frames in a full 0..1 swing (5 ms (`RAMP_MS`)).
     frames: u32,
     scale: fn(T, f32) -> T,
 }
@@ -142,7 +142,7 @@ impl<T> PauseFade<T> {
 ///   By default the cut to silence (and back) is immediate, so a pause or
 ///   resume mid-waveform can click. An `f32` buffer built with
 ///   [`SampleBuffer::with_pause_fade`] instead ramps linearly to zero over
-///   [`RAMP_MS`] on pause and back up on resume. The fade-out keeps CONSUMING
+///   5 ms (`RAMP_MS`) on pause and back up on resume. The fade-out keeps CONSUMING
 ///   real samples (they are audible, so they advance the position and count in
 ///   `played_frames`); the hold-position guarantee applies from the moment the
 ///   ramp reaches zero, and resume continues from there. Integer and DoP
@@ -360,7 +360,7 @@ impl SampleBuffer<i32> {
 }
 
 impl SampleBuffer<f32> {
-    /// Fade out over [`RAMP_MS`] on pause and in over [`RAMP_MS`] on resume
+    /// Fade out over 5 ms (`RAMP_MS`) on pause and in over 5 ms (`RAMP_MS`) on resume
     /// instead of cutting to silence, so pausing mid-waveform does not click.
     /// `sample_rate` is the output device rate. The fade is linear and applied
     /// per frame (every channel of a frame shares one gain). A buffer created
