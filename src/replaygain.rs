@@ -40,6 +40,8 @@ pub struct ReplayGainTags {
 ///   so the track gain is used while `random` is set and the album gain otherwise. There is no
 ///   cross-fallback to the other gain when the selected one is missing (MPD behaves the same
 ///   way); the `missing_preamp` applies.
+/// - Non-finite gains count as missing and non-finite peaks are ignored. A peak of `0` (or less)
+///   disables the `normalization` clamp, as in MPD.
 #[must_use]
 pub fn compute_gain_scale(
     tags: &ReplayGainTags,
@@ -61,11 +63,19 @@ pub fn compute_gain_scale(
             }
         }
     };
+    // Tags are file-controlled and `f32::parse` accepts `nan`/`inf`: a
+    // non-finite gain counts as missing, a non-finite peak as absent.
+    let gain_opt = gain_opt.filter(|g| g.is_finite());
+    let peak_opt = peak_opt.filter(|p| p.is_finite());
     let (db, peak) = match gain_opt {
         Some(gain) => (gain + preamp, peak_opt),
         None => (missing_preamp, None),
     };
     let mut scale = db_to_linear(db);
+    if !scale.is_finite() {
+        // Non-finite or overflowing preamp: fall back to unity.
+        return 1.0;
+    }
     if normalization
         && let Some(pk) = peak
         && pk > 0.0
@@ -139,5 +149,50 @@ mod tests {
         assert!((scale - 1.0 / 0.9).abs() < 1e-6);
         let unclamped = compute_gain_scale(&t, ReplayGainMode::Track, 0.0, 0.0, false, false);
         assert!(unclamped > scale);
+    }
+
+    #[test]
+    fn non_finite_gain_is_treated_as_missing() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let t = ReplayGainTags {
+                track_gain: Some(bad),
+                track_peak: Some(0.5),
+                ..Default::default()
+            };
+            let scale = compute_gain_scale(&t, ReplayGainMode::Track, 0.0, -9.0, true, false);
+            assert!(
+                (scale - 10f32.powf(-9.0 / 20.0)).abs() < 1e-6,
+                "{bad}: {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_peak_is_ignored_and_zero_peak_skips_clamp() {
+        for bad in [f32::NAN, f32::INFINITY, 0.0] {
+            let t = ReplayGainTags {
+                track_gain: Some(6.0),
+                track_peak: Some(bad),
+                ..Default::default()
+            };
+            let scale = compute_gain_scale(&t, ReplayGainMode::Track, 0.0, 0.0, true, false);
+            assert!(
+                (scale - 10f32.powf(6.0 / 20.0)).abs() < 1e-5,
+                "{bad}: {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflowing_preamp_falls_back_to_unity() {
+        let scale = compute_gain_scale(
+            &tags(),
+            ReplayGainMode::Track,
+            f32::INFINITY,
+            0.0,
+            true,
+            false,
+        );
+        assert_eq!(scale, 1.0);
     }
 }

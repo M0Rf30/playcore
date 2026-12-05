@@ -3,7 +3,7 @@
 //! In-place DSP stage trait, the ordered [`FilterChain`] and the live [`VolumeFilter`].
 //!
 //! [`VolumeFilter`] reads a live `Arc<AtomicU8>` (0..=100) so the volume can be changed without
-//! touching the chain.
+//! touching the chain; a change is ramped across the next buffer to avoid clicks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -27,16 +27,27 @@ pub trait AudioFilter: Send {
 
 /// Software volume control (0..=100) read live from a shared atomic.
 ///
-/// At `volume == 100` the filter short-circuits and returns immediately (no
-/// multiply).  The atomic is read with `Acquire` ordering so any preceding
-/// `store(Release)` from another thread is visible.
+/// Values above 100 are clamped to 100. At a steady `volume == 100` the filter
+/// short-circuits and returns immediately (no multiply). When the volume
+/// changed since the previous buffer, the gain is ramped linearly per frame
+/// across the buffer (reaching the new value on its last frame), so mute,
+/// unmute and large steps do not click. The very first buffer applies the
+/// current volume without a ramp. The atomic is read with `Acquire` ordering
+/// so any preceding `store(Release)` from another thread is visible.
 pub struct VolumeFilter {
     volume: Arc<AtomicU8>,
+    channels: usize,
+    /// Scale applied at the end of the previous buffer (`None` before the first).
+    current: Option<f32>,
 }
 
 impl VolumeFilter {
     pub fn new(volume: Arc<AtomicU8>) -> Self {
-        Self { volume }
+        Self {
+            volume,
+            channels: 1,
+            current: None,
+        }
     }
 }
 
@@ -45,14 +56,34 @@ impl AudioFilter for VolumeFilter {
         "volume"
     }
 
+    fn set_format(&mut self, _sample_rate: u32, channels: u8) {
+        self.channels = usize::from(channels).max(1);
+    }
+
     fn apply(&mut self, buf: &mut [f32]) {
-        let v = self.volume.load(Ordering::Acquire);
-        if v == 100 {
+        let v = self.volume.load(Ordering::Acquire).min(100);
+        let target = f32::from(v) / 100.0;
+        let start = self.current.replace(target).unwrap_or(target);
+        if start == target {
+            if v != 100 {
+                for s in buf.iter_mut() {
+                    *s *= target;
+                }
+            }
             return;
         }
-        let scale = v as f32 / 100.0;
-        for s in buf.iter_mut() {
-            *s *= scale;
+        // Ramp per frame so every channel of a frame shares its gain.
+        let frames = buf.len().div_ceil(self.channels);
+        let step = (target - start) / frames as f32;
+        for (i, frame) in buf.chunks_mut(self.channels).enumerate() {
+            let g = if i + 1 == frames {
+                target
+            } else {
+                start + step * (i + 1) as f32
+            };
+            for s in frame {
+                *s *= g;
+            }
         }
     }
 }
@@ -63,6 +94,8 @@ impl AudioFilter for VolumeFilter {
 #[derive(Default)]
 pub struct FilterChain {
     filters: Vec<Box<dyn AudioFilter>>,
+    /// Last format passed to [`Self::configure`], applied to filters pushed later.
+    format: Option<(u32, u8)>,
 }
 
 impl FilterChain {
@@ -70,8 +103,12 @@ impl FilterChain {
         Self::default()
     }
 
-    /// Append a filter to the end of the chain.
-    pub fn push(&mut self, f: Box<dyn AudioFilter>) {
+    /// Append a filter to the end of the chain. If the chain was already
+    /// [configured](Self::configure), the filter is told the current format.
+    pub fn push(&mut self, mut f: Box<dyn AudioFilter>) {
+        if let Some((sample_rate, channels)) = self.format {
+            f.set_format(sample_rate, channels);
+        }
         self.filters.push(f);
     }
 
@@ -96,8 +133,10 @@ impl FilterChain {
         self.filters.iter().map(|f| f.name()).collect()
     }
 
-    /// Propagate the stream format to every filter.
+    /// Propagate the stream format to every filter, and remember it for filters
+    /// pushed afterwards.
     pub fn configure(&mut self, sample_rate: u32, channels: u8) {
+        self.format = Some((sample_rate, channels));
         for f in self.filters.iter_mut() {
             f.set_format(sample_rate, channels);
         }
@@ -173,5 +212,64 @@ mod tests {
         assert!(chain.is_empty());
         chain.push(Box::new(VolumeFilter::new(Arc::new(AtomicU8::new(100)))));
         assert!(!chain.is_empty());
+    }
+
+    // Values above 100 (stray stores) are clamped to unity, not amplified.
+    #[test]
+    fn volume_filter_above_100_is_clamped() {
+        let vol = Arc::new(AtomicU8::new(255));
+        let mut f = VolumeFilter::new(vol);
+        let mut buf = ones(4);
+        f.apply(&mut buf);
+        assert_eq!(buf, ones(4));
+    }
+
+    // A volume change ramps across the buffer instead of stepping.
+    #[test]
+    fn volume_filter_ramps_changes_per_frame() {
+        let vol = Arc::new(AtomicU8::new(100));
+        let mut f = VolumeFilter::new(Arc::clone(&vol));
+        f.set_format(48_000, 2);
+        let mut warm = ones(4);
+        f.apply(&mut warm);
+        assert_eq!(warm, ones(4));
+
+        vol.store(0, Ordering::Release);
+        let mut buf = ones(8); // 4 stereo frames
+        f.apply(&mut buf);
+        let expect = [0.75f32, 0.5, 0.25, 0.0];
+        for (i, e) in expect.iter().enumerate() {
+            assert!(
+                (buf[2 * i] - e).abs() < 1e-6 && buf[2 * i] == buf[2 * i + 1],
+                "frame {i}"
+            );
+        }
+        // Settled: the next buffer is plain silence.
+        let mut next = ones(4);
+        f.apply(&mut next);
+        assert!(next.iter().all(|&s| s == 0.0));
+    }
+
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(u32, u8)>>>);
+    impl AudioFilter for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn apply(&mut self, _buf: &mut [f32]) {}
+        fn set_format(&mut self, sample_rate: u32, channels: u8) {
+            self.0.lock().unwrap().push((sample_rate, channels));
+        }
+    }
+
+    // A filter pushed after configure() still learns the stream format.
+    #[test]
+    fn filter_chain_push_after_configure_sets_format() {
+        let log = Default::default();
+        let mut chain = FilterChain::new();
+        chain.push(Box::new(Recorder(std::sync::Arc::clone(&log))));
+        assert!(log.lock().unwrap().is_empty(), "no format known yet");
+        chain.configure(44_100, 2);
+        chain.push(Box::new(Recorder(std::sync::Arc::clone(&log))));
+        assert_eq!(*log.lock().unwrap(), vec![(44_100, 2), (44_100, 2)]);
     }
 }

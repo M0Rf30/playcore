@@ -68,7 +68,7 @@ impl Error {
         Self::from_symphonia_message(err, message)
     }
 
-    fn from_symphonia_message(err: SymphoniaError, message: String) -> Self {
+    pub(crate) fn from_symphonia_message(err: SymphoniaError, message: String) -> Self {
         let kind = match &err {
             SymphoniaError::IoError(e) => MediaErrorKind::Io(e.kind()),
             SymphoniaError::DecodeError(_) => MediaErrorKind::Decode,

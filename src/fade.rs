@@ -86,10 +86,15 @@ impl FadeControl {
         self.secs() > 0.0
     }
 
-    /// Start ramping toward `target` (`0.0` or `1.0`) over `secs` seconds.
+    /// Start ramping toward `target` (`0.0` or `1.0`) over `secs` seconds
+    /// (clamped to `0..=MAX_FADE_SECS`). A non-finite `target` or `secs` is
+    /// ignored: a NaN target would freeze the stream gain forever.
     pub fn ramp_to(&self, target: f32, secs: f32) {
+        if !target.is_finite() || !secs.is_finite() {
+            return;
+        }
         self.ramp_secs_bits
-            .store(secs.max(0.0).to_bits(), Ordering::Release);
+            .store(secs.clamp(0.0, MAX_FADE_SECS).to_bits(), Ordering::Release);
         self.target_bits
             .store(target.clamp(0.0, 1.0).to_bits(), Ordering::Release);
     }
@@ -366,5 +371,62 @@ mod tests {
         ctl.set_secs(f32::NAN);
         assert_eq!(ctl.secs(), 0.0);
         assert!(!ctl.enabled());
+    }
+
+    #[test]
+    fn ramp_to_ignores_non_finite_and_clamps_secs() {
+        let ctl = FadeControl::new();
+        ctl.ramp_to(0.0, 1.0);
+        ctl.ramp_to(f32::NAN, 0.5);
+        ctl.ramp_to(1.0, f32::NAN);
+        ctl.ramp_to(f32::INFINITY, f32::INFINITY);
+        assert_eq!(ctl.target(), 0.0);
+        assert_eq!(ctl.ramp_secs(), 1.0);
+        ctl.ramp_to(1.0, 99.0);
+        assert_eq!(ctl.ramp_secs(), MAX_FADE_SECS);
+        ctl.ramp_to(0.5, -3.0);
+        assert_eq!(ctl.ramp_secs(), 0.0);
+        assert_eq!(ctl.target(), 0.5);
+    }
+
+    #[test]
+    fn retargeting_mid_ramp_reverses_from_current_progress() {
+        let ctl = FadeControl::new();
+        ctl.set_secs(0.01); // 10 frames at 1 kHz
+        ctl.arm_stream_start(true);
+        let mut ramp = FadeRamp::new(ctl.clone(), 1000, 1);
+        let mut buf = vec![1.0f32; 5];
+        ramp_buffer(&mut ramp, &mut buf);
+        let mid = ramp.progress();
+        assert!(mid > 0.0 && mid < 1.0);
+        ctl.fade_out();
+        let mut buf = vec![1.0f32; 3];
+        ramp_buffer(&mut ramp, &mut buf);
+        assert!(ramp.progress() < mid, "must turn around, not jump");
+        assert!(ramp.progress() > 0.0);
+    }
+
+    #[test]
+    fn channel_phase_survives_odd_sized_periods() {
+        let ctl = FadeControl::new();
+        ctl.set_secs(0.01);
+        ctl.arm_stream_start(true);
+        let mut ramp = FadeRamp::new(ctl, 1000, 2);
+        // 3-sample periods split frames across `begin()` calls.
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            let mut buf = vec![1.0f32; 3];
+            ramp_buffer(&mut ramp, &mut buf);
+            all.extend(buf);
+        }
+        for frame in all.chunks(2) {
+            assert_eq!(frame[0], frame[1], "channels of a frame must share a gain");
+        }
+        assert!(
+            all.chunks(2)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[1][0] > w[0][0])
+        );
     }
 }

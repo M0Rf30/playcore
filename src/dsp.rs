@@ -46,7 +46,10 @@ impl BiquadCoeffs {
     };
 
     /// RBJ "peaking EQ" section. A gain of (effectively) 0 dB yields
-    /// [`Self::IDENTITY`] exactly. `freq` is clamped below Nyquist.
+    /// [`Self::IDENTITY`] exactly. So do a band at or above Nyquist (it cannot
+    /// act on this stream and is *not* moved down), a non-finite `freq` or
+    /// `gain_db`, and a non-finite or non-positive `q`. `freq` is clamped to
+    /// `1.0..=0.499 * sample_rate`.
     #[must_use]
     pub fn peaking(sample_rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
         if gain_db.abs() < 1e-9 {
@@ -59,7 +62,13 @@ impl BiquadCoeffs {
     /// (used to prove that a 0 dB band is mathematically an identity).
     #[must_use]
     pub fn peaking_unchecked(sample_rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
-        if sample_rate < 100.0 || q <= 0.0 || !q.is_finite() {
+        if sample_rate < 100.0
+            || q <= 0.0
+            || !q.is_finite()
+            || !freq.is_finite()
+            || !gain_db.is_finite()
+            || freq >= sample_rate * 0.5
+        {
             return Self::IDENTITY;
         }
         let f = freq.clamp(1.0, sample_rate * 0.499);
@@ -68,12 +77,18 @@ impl BiquadCoeffs {
         let alpha = w0.sin() / (2.0 * q);
         let cos_w0 = w0.cos();
         let a0 = 1.0 + alpha / a;
-        Self {
+        let c = Self {
             b0: (1.0 + alpha * a) / a0,
             b1: (-2.0 * cos_w0) / a0,
             b2: (1.0 - alpha * a) / a0,
             a1: (-2.0 * cos_w0) / a0,
             a2: (1.0 - alpha / a) / a0,
+        };
+        // An absurd gain can overflow `10^(dB/40)`; never hand out NaN/inf.
+        if [c.b0, c.b1, c.b2, c.a1, c.a2].iter().all(|v| v.is_finite()) {
+            c
+        } else {
+            Self::IDENTITY
         }
     }
 
@@ -106,11 +121,23 @@ pub struct BiquadState {
 
 impl BiquadState {
     /// Run one sample through `c`.
+    ///
+    /// A non-finite result (from a NaN/Inf input or unstable coefficients)
+    /// clears the state and yields `0.0`, so one bad sample cannot poison the
+    /// filter forever.
     #[inline]
     pub fn process(&mut self, c: &BiquadCoeffs, x: f64) -> f64 {
         let y = c.b0 * x + self.z1;
+        if !y.is_finite() {
+            *self = Self::default();
+            return 0.0;
+        }
         self.z1 = c.b1 * x - c.a1 * y + self.z2;
         self.z2 = c.b2 * x - c.a2 * y;
+        if !(self.z1.is_finite() && self.z2.is_finite()) {
+            *self = Self::default();
+            return y;
+        }
         // Flush denormals so a long silence does not become expensive.
         if self.z1.abs() < 1e-30 {
             self.z1 = 0.0;
@@ -124,7 +151,8 @@ impl BiquadState {
 
 // ── Equalizer ────────────────────────────────────────────────────────────────
 
-/// Upper bound on the number of bands of one equalizer.
+/// Upper bound on the number of bands of one equalizer; [`Equalizer::new`]
+/// ignores any bands beyond it.
 pub const MAX_EQ_BANDS: usize = 32;
 
 /// One peaking band.
@@ -140,6 +168,11 @@ pub struct EqBand {
 
 /// N-band parametric equalizer built from cascaded peaking biquads, with a
 /// leading preamp. Coefficients are recomputed on a sample-rate change.
+///
+/// Bands at or above Nyquist, and bands with non-finite parameters, are
+/// disabled (identity) rather than moved. [`AudioFilter::set_format`]
+/// allocates when the format changes, so call it from the control/decode
+/// thread, not from the audio callback.
 pub struct Equalizer {
     bands: Vec<EqBand>,
     preamp: f64,
@@ -151,11 +184,14 @@ pub struct Equalizer {
 }
 
 impl Equalizer {
+    /// At most [`MAX_EQ_BANDS`] bands are kept; a non-finite `preamp_db` is 0 dB.
     #[must_use]
-    pub fn new(bands: Vec<EqBand>, preamp_db: f64, sample_rate: u32, channels: u8) -> Self {
+    pub fn new(mut bands: Vec<EqBand>, preamp_db: f64, sample_rate: u32, channels: u8) -> Self {
+        bands.truncate(MAX_EQ_BANDS);
+        let preamp = db_to_lin(preamp_db);
         let mut eq = Self {
             bands,
-            preamp: db_to_lin(preamp_db),
+            preamp: if preamp.is_finite() { preamp } else { 1.0 },
             sample_rate,
             channels: usize::from(channels),
             coeffs: Vec::new(),
@@ -281,6 +317,17 @@ pub struct Normalize {
     limiter: f32,
 }
 
+/// `db_to_lin` as `f32`, falling back to `default_db` when `db` is NaN or the
+/// conversion over/underflows to a non-finite value.
+fn lin_or_default(db: f64, default_db: f64) -> f32 {
+    let v = db_to_lin(db) as f32;
+    if v.is_finite() {
+        v
+    } else {
+        db_to_lin(default_db) as f32
+    }
+}
+
 /// One-pole smoothing coefficient for time constant `ms` at `sample_rate`.
 fn smoothing_coef(ms: f64, sample_rate: u32) -> f32 {
     let samples = (ms * 0.001 * f64::from(sample_rate)).max(1.0);
@@ -311,9 +358,11 @@ impl Normalize {
 
     fn update_coefs(&mut self) {
         let p = &self.params;
-        self.target = db_to_lin(p.target_db) as f32;
-        self.max_gain = db_to_lin(p.max_gain_db) as f32;
-        self.ceiling = db_to_lin(p.ceiling_db) as f32;
+        let defaults = NormalizeParams::default();
+        self.target = lin_or_default(p.target_db, defaults.target_db);
+        // `max_gain` must stay >= `MIN_GAIN` or `clamp` in `apply` would panic.
+        self.max_gain = lin_or_default(p.max_gain_db, defaults.max_gain_db).max(MIN_GAIN);
+        self.ceiling = lin_or_default(p.ceiling_db, defaults.ceiling_db);
         self.attack_coef = smoothing_coef(p.attack_ms, self.sample_rate);
         self.release_coef = smoothing_coef(p.release_ms, self.sample_rate);
         // The envelope decays by exp(-1/tau) per frame.
@@ -346,7 +395,16 @@ impl AudioFilter for Normalize {
             return;
         }
         for frame in buf.chunks_mut(self.channels) {
-            let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            // A NaN/Inf sample would pin the envelope (and turn into NaN via
+            // `inf * 0`): treat it as silence.
+            let mut peak = 0.0f32;
+            for s in frame.iter_mut() {
+                if s.is_finite() {
+                    peak = peak.max(s.abs());
+                } else {
+                    *s = 0.0;
+                }
+            }
             self.env = peak.max(self.env * self.env_decay);
 
             let desired = if self.env < SILENCE_ENVELOPE {
@@ -398,6 +456,10 @@ pub enum RouteMode {
 
 /// Channel router. Stream layouts a mode does not apply to (e.g. `swap` on
 /// a 6-channel stream, or a `map` of the wrong length) pass through unchanged.
+///
+/// [`AudioFilter::set_format`] allocates its scratch buffer when the channel
+/// count changes, so call it from the control/decode thread, not from the
+/// audio callback; `apply` never allocates.
 pub struct Route {
     mode: RouteMode,
     channels: usize,
@@ -436,8 +498,11 @@ impl AudioFilter for Route {
     }
 
     fn set_format(&mut self, _sample_rate: u32, channels: u8) {
-        self.channels = usize::from(channels);
-        self.scratch = vec![0.0; self.channels];
+        let channels = usize::from(channels);
+        if channels != self.channels {
+            self.channels = channels;
+            self.scratch = vec![0.0; channels];
+        }
     }
 
     fn apply(&mut self, buf: &mut [f32]) {
@@ -712,5 +777,177 @@ mod tests {
         let mut buf = [1.0, 2.0];
         r.apply(&mut buf);
         assert_eq!(buf, [2.0, 1.0]);
+    }
+
+    #[test]
+    fn band_at_or_above_nyquist_is_disabled_not_moved() {
+        // 16 kHz is above Nyquist at 22.05 kHz and 32 kHz.
+        for sr in [22_050u32, 32_000] {
+            let c = BiquadCoeffs::peaking(f64::from(sr), 16_000.0, 12.0, 1.0);
+            assert!(c.is_identity(), "{sr}");
+            let eq = Equalizer::new(
+                vec![EqBand {
+                    freq: 16_000.0,
+                    gain_db: 12.0,
+                    q: 1.0,
+                }],
+                0.0,
+                sr,
+                2,
+            );
+            assert_eq!(eq.active_bands(), 0, "{sr}");
+        }
+        // Below Nyquist it is still active, and a rate change drops it again.
+        let mut eq = Equalizer::new(
+            vec![EqBand {
+                freq: 16_000.0,
+                gain_db: 12.0,
+                q: 1.0,
+            }],
+            0.0,
+            48_000,
+            2,
+        );
+        assert_eq!(eq.active_bands(), 1);
+        eq.set_format(32_000, 2);
+        assert_eq!(eq.active_bands(), 0);
+    }
+
+    #[test]
+    fn equalizer_enforces_max_bands() {
+        let bands = (0..MAX_EQ_BANDS + 10)
+            .map(|i| EqBand {
+                freq: 100.0 + 50.0 * i as f64,
+                gain_db: 3.0,
+                q: 1.0,
+            })
+            .collect();
+        let eq = Equalizer::new(bands, 0.0, 48_000, 2);
+        assert_eq!(eq.active_bands(), MAX_EQ_BANDS);
+    }
+
+    #[test]
+    fn non_finite_band_params_are_identity() {
+        for (f, g, q) in [
+            (f64::NAN, 6.0, 1.0),
+            (1000.0, f64::NAN, 1.0),
+            (1000.0, f64::INFINITY, 1.0),
+            (1000.0, 6.0, f64::NAN),
+            (f64::INFINITY, 6.0, 1.0),
+            (1000.0, 1e9, 1.0), // 10^(dB/40) overflows
+        ] {
+            assert!(
+                BiquadCoeffs::peaking(48_000.0, f, g, q).is_identity(),
+                "{f} {g} {q}"
+            );
+        }
+        let eq = Equalizer::new(Vec::new(), f64::NAN, 48_000, 1);
+        let mut buf = [0.5f32; 4];
+        let mut eq = eq;
+        eq.apply(&mut buf);
+        assert_eq!(buf, [0.5; 4]);
+    }
+
+    #[test]
+    fn equalizer_recovers_from_non_finite_input() {
+        let mut eq = Equalizer::new(
+            vec![EqBand {
+                freq: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            }],
+            0.0,
+            48_000,
+            1,
+        );
+        let mut bad = vec![0.1f32, f32::NAN, f32::INFINITY, 0.1];
+        eq.apply(&mut bad);
+        assert!(bad.iter().all(|s| s.is_finite()), "{bad:?}");
+        let mut good = sine(4800, 1000.0, 48_000.0, 0.25);
+        eq.apply(&mut good);
+        assert!(good.iter().all(|s| s.is_finite()));
+        assert!(rms(&good[2400..]) > 0.1, "filter still alive");
+    }
+
+    #[test]
+    fn equalizer_channel_count_change_resets_state() {
+        let mut eq = Equalizer::new(
+            vec![EqBand {
+                freq: 500.0,
+                gain_db: 9.0,
+                q: 0.7,
+            }],
+            0.0,
+            44_100,
+            2,
+        );
+        let mut buf = vec![0.3f32; 64];
+        eq.apply(&mut buf);
+        eq.set_format(44_100, 6);
+        let mut buf6 = vec![0.0f32; 6 * 16];
+        eq.apply(&mut buf6);
+        assert!(buf6.iter().all(|&s| s == 0.0), "stale state leaked");
+        // Odd-length buffer (trailing partial frame) must not panic.
+        let mut odd = vec![0.1f32; 6 * 4 + 4];
+        eq.apply(&mut odd);
+    }
+
+    #[test]
+    fn normalize_small_or_nan_max_gain_does_not_panic() {
+        for max_gain_db in [-60.0, -1000.0, f64::NAN, f64::NEG_INFINITY] {
+            let params = NormalizeParams {
+                max_gain_db,
+                ..NormalizeParams::default()
+            };
+            let mut n = Normalize::new(params, 8000, 1);
+            let mut buf = sine(2000, 200.0, 8000.0, 0.5);
+            n.apply(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite()), "{max_gain_db}");
+        }
+        let params = NormalizeParams {
+            target_db: f64::NAN,
+            ceiling_db: f64::NAN,
+            ..NormalizeParams::default()
+        };
+        let mut n = Normalize::new(params, 8000, 1);
+        let mut buf = sine(2000, 200.0, 8000.0, 0.5);
+        n.apply(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn normalize_survives_non_finite_input_and_format_change() {
+        let sr = 8000u32;
+        let ceiling = db_to_lin(NormalizeParams::default().ceiling_db) as f32;
+        let mut n = Normalize::new(NormalizeParams::default(), sr, 2);
+        let mut buf = vec![
+            0.5f32,
+            f32::NAN,
+            f32::INFINITY,
+            -0.5,
+            0.2,
+            f32::NEG_INFINITY,
+        ];
+        n.apply(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()), "{buf:?}");
+        // The envelope is not pinned: normal audio still gets sensible gain.
+        let mut tone: Vec<f32> = sine(sr as usize * 2, 200.0, f64::from(sr), 0.5)
+            .iter()
+            .flat_map(|&s| [s, s])
+            .collect();
+        n.apply(&mut tone);
+        let peak = tone[tone.len() / 2..]
+            .iter()
+            .fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.1 && peak <= ceiling * 1.0001, "{peak}");
+
+        // Rate and channel count change mid-stream.
+        n.set_format(48_000, 6);
+        let mut buf6 = vec![0.3f32; 6 * 100 + 2];
+        n.apply(&mut buf6);
+        assert!(
+            buf6.iter()
+                .all(|s| s.is_finite() && s.abs() <= ceiling * 1.0001)
+        );
     }
 }

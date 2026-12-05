@@ -19,6 +19,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// Largest linear gain [`OutputControl::set_gain`] accepts (+12 dB).
+pub const MAX_GAIN: f32 = 4.0;
+
+/// Clamp `gain` to `0.0..=MAX_GAIN`; `None` for `NaN`.
+#[inline]
+fn sanitize_gain(gain: f32) -> Option<f32> {
+    if gain.is_nan() {
+        None
+    } else {
+        Some(gain.clamp(0.0, MAX_GAIN))
+    }
+}
+
 /// Shared out-of-band control state for one engine's audio outputs.
 ///
 /// `flush_generation` is bumped by the engine BEFORE a seek, stop, or
@@ -30,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[derive(Debug)]
 pub struct OutputControl {
     shared: Arc<SharedState>,
-    /// Linear gain (0.0..=1.0 in normal use), IEEE-754 bits of an `f32`.
+    /// Linear gain (`0.0..=`[`MAX_GAIN`], 1.0 in normal use), IEEE-754 bits of an `f32`.
     /// Applied at playback time in the callback with a short ramp to avoid
     /// clicks, not baked into chunks at decode/write time. Per-control (see
     /// [`Self::with_own_gain`]) so every output can carry its own gain.
@@ -63,11 +76,12 @@ impl OutputControl {
 
     /// A control block sharing pause / flush / played-frames state with
     /// `self` but with its OWN gain, initialised to `gain`. Lets each output
-    /// apply (or skip) the software volume independently.
+    /// apply (or skip) the software volume independently. `gain` is sanitised
+    /// like [`Self::set_gain`]; a `NaN` falls back to unity.
     pub fn with_own_gain(&self, gain: f32) -> Self {
         Self {
             shared: self.shared.clone(),
-            gain_bits: AtomicU32::new(gain.to_bits()),
+            gain_bits: AtomicU32::new(sanitize_gain(gain).unwrap_or(1.0).to_bits()),
         }
     }
 
@@ -104,9 +118,17 @@ impl OutputControl {
         f32::from_bits(self.gain_bits.load(Ordering::Acquire))
     }
 
+    /// Set the live linear gain.
+    ///
+    /// The value is sanitised so the audio thread never sees a poisonous
+    /// target: negative gains (polarity inversion) clamp to `0.0`, values above
+    /// [`MAX_GAIN`] (including `+inf`) clamp to [`MAX_GAIN`], and a `NaN` is
+    /// ignored, leaving the previous gain in place.
     #[inline]
     pub fn set_gain(&self, gain: f32) {
-        self.gain_bits.store(gain.to_bits(), Ordering::Release);
+        if let Some(gain) = sanitize_gain(gain) {
+            self.gain_bits.store(gain.to_bits(), Ordering::Release);
+        }
     }
 
     #[inline]
@@ -157,6 +179,26 @@ mod tests {
         assert!((c.gain() - 1.0).abs() < f32::EPSILON);
         c.set_gain(0.25);
         assert!((c.gain() - 0.25).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn set_gain_sanitises_nan_inf_and_negative() {
+        let c = OutputControl::new();
+        c.set_gain(0.5);
+        c.set_gain(f32::NAN);
+        assert_eq!(c.gain(), 0.5, "NaN must leave the previous gain");
+        c.set_gain(-0.7);
+        assert_eq!(c.gain(), 0.0, "negative gain must clamp to silence");
+        c.set_gain(f32::NEG_INFINITY);
+        assert_eq!(c.gain(), 0.0);
+        c.set_gain(f32::INFINITY);
+        assert_eq!(c.gain(), MAX_GAIN);
+        c.set_gain(1000.0);
+        assert_eq!(c.gain(), MAX_GAIN);
+
+        let child = c.with_own_gain(f32::NAN);
+        assert_eq!(child.gain(), 1.0);
+        assert_eq!(c.with_own_gain(-1.0).gain(), 0.0);
     }
 
     #[test]

@@ -31,8 +31,8 @@
 use crate::error::{Error, Result};
 use symphonia::core::codecs::audio::{BitOrder, ChannelDataLayout};
 
-const DOP_MARKER_1: u8 = 0x05;
-const DOP_MARKER_2: u8 = 0xFA;
+pub(crate) const DOP_MARKER_1: u8 = 0x05;
+pub(crate) const DOP_MARKER_2: u8 = 0xFA;
 
 /// Base DSD sample rate (DSD64 = 44.1 kHz x 64). Every standard DSD rate
 /// (DSD128, DSD256, DSD512, ...) is a power-of-two multiple of this.
@@ -58,6 +58,25 @@ const BIT_REVERSE_TABLE: [u8; 256] = {
     table
 };
 
+/// DoP idle payload byte: the DSD "silence" pattern `0x69`.
+pub(crate) const DOP_IDLE_BYTE: u8 = 0x69;
+
+/// The marker following `marker` in the alternating `0x05`/`0xFA` sequence.
+#[inline]
+pub(crate) fn next_dop_marker(marker: u8) -> u8 {
+    if marker == DOP_MARKER_1 {
+        DOP_MARKER_2
+    } else {
+        DOP_MARKER_1
+    }
+}
+
+/// Pack one DoP word, left-aligned in 32 bits: `[marker][byte1][byte2][0x00]`.
+#[inline]
+pub(crate) fn dop_word(marker: u8, byte1: u8, byte2: u8) -> i32 {
+    ((u32::from(marker) << 24) | (u32::from(byte1) << 16) | (u32::from(byte2) << 8)) as i32
+}
+
 /// Reverse the bits in a byte using lookup table.
 /// Used when source DSD is LSB-first but DAC expects MSB-first in DoP.
 #[inline]
@@ -65,16 +84,30 @@ fn reverse_bits(byte: u8) -> u8 {
     BIT_REVERSE_TABLE[byte as usize]
 }
 
-/// DoP encoder that converts DSD data to DoP-encoded PCM
+/// DoP encoder that converts DSD data to DoP-encoded PCM.
+///
+/// The encoder is stateful: the marker alternation and any bytes that do not
+/// yet fill a whole DoP frame carry over between [`Self::encode`] calls, so
+/// packets of any length can be fed back to back. Call [`Self::reset`] after a
+/// seek or flush, when the next data is not contiguous with the previous.
 pub struct DopEncoder {
     dsd_sample_rate: u32,
     channels: usize,
     marker_toggle: bool,
     channel_layout: ChannelDataLayout,
     bit_order: BitOrder,
+    /// Interleaved: trailing bytes (fewer than one frame, `2 * channels`) of the
+    /// previous call. Planar: at most one byte per channel, channel-major.
+    carry: Vec<u8>,
 }
 
 impl DopEncoder {
+    /// Create an encoder for `dsd_sample_rate` (Hz) and `channels` channels.
+    ///
+    /// Only the 44.1 kHz DSD family is accepted: the rate must be a
+    /// power-of-two multiple of DSD64 (2.8224 MHz). The 48 kHz family
+    /// (for example 3.072 MHz "DSD64 at 48k") is rejected, as is a channel
+    /// count of zero.
     pub fn new(
         dsd_sample_rate: u32,
         channels: usize,
@@ -98,6 +131,9 @@ impl DopEncoder {
                 "Unsupported DSD sample rate: {dsd_sample_rate}"
             )));
         }
+        if channels == 0 {
+            return Err(Error::other("DoP encoder needs at least one channel"));
+        }
 
         Ok(Self {
             dsd_sample_rate,
@@ -105,6 +141,7 @@ impl DopEncoder {
             marker_toggle: false,
             channel_layout,
             bit_order,
+            carry: Vec::with_capacity(channels * BYTES_PER_CHANNEL_FRAME),
         })
     }
 
@@ -114,140 +151,159 @@ impl DopEncoder {
         self.dsd_sample_rate / 16
     }
 
-    /// Convert DSD samples to DoP-encoded 24-bit PCM samples
-    ///
-    /// Input: Raw DSD data (1 bit per sample, packed into bytes)
-    /// Output: 24-bit PCM samples (as i32) ready for playback
-    ///
-    /// Handles both planar and interleaved channel layouts
-    /// Handles both LSB-first and MSB-first bit orders
-    ///
-    /// DoP PCM output (always interleaved):
-    /// [L_marker_DSD0-15, R_marker_DSD0-15, ...] for each frame
-    pub fn encode(&mut self, dsd_data: &[u8], output: &mut Vec<i32>) {
-        // Each DoP PCM sample contains 16 DSD bits (2 bytes per channel)
-        let dsd_bytes_per_channel_per_frame = 2;
+    /// Restart the marker alternation (next frame carries `0x05`) and discard
+    /// any carried-over partial frame. Call after a seek or flush.
+    pub fn reset(&mut self) {
+        self.marker_toggle = false;
+        self.carry.clear();
+    }
 
-        match self.channel_layout {
-            ChannelDataLayout::Planar => {
-                // Planar layout: all bytes for channel 0, then all for channel 1
-                let bytes_per_channel = dsd_data.len() / self.channels;
-                let num_frames = bytes_per_channel / dsd_bytes_per_channel_per_frame;
+    #[inline]
+    fn next_marker(&mut self) -> u8 {
+        let marker = if self.marker_toggle {
+            DOP_MARKER_2
+        } else {
+            DOP_MARKER_1
+        };
+        self.marker_toggle = !self.marker_toggle;
+        marker
+    }
 
-                // Reserve space for output (one sample per channel per frame, interleaved)
-                output.clear();
-                output.reserve(num_frames * self.channels);
+    #[inline]
+    fn pack(&self, marker: u8, byte1: u8, byte2: u8) -> i32 {
+        // DSF data is LSB-first, DoP wants the oldest DSD bit in the MSB.
+        if self.bit_order == BitOrder::LsbFirst {
+            dop_word(marker, reverse_bits(byte1), reverse_bits(byte2))
+        } else {
+            dop_word(marker, byte1, byte2)
+        }
+    }
 
-                for frame_idx in 0..num_frames {
-                    // Alternate marker for each frame
-                    let marker = if self.marker_toggle {
-                        DOP_MARKER_2
-                    } else {
-                        DOP_MARKER_1
-                    };
-                    self.marker_toggle = !self.marker_toggle;
-
-                    // Process each channel (convert planar to interleaved output)
-                    for ch in 0..self.channels {
-                        // Calculate offset in planar layout
-                        let channel_offset = ch * bytes_per_channel;
-                        let dsd_offset =
-                            channel_offset + (frame_idx * dsd_bytes_per_channel_per_frame);
-
-                        // Guard against a truncated trailing frame: stop
-                        // encoding rather than panic on short input.
-                        if dsd_offset + 1 >= dsd_data.len() {
-                            break;
-                        }
-
-                        // Get 2 bytes of DSD data for this channel
-                        let dsd_byte1 = dsd_data[dsd_offset];
-                        let dsd_byte2 = dsd_data[dsd_offset + 1];
-
-                        // Apply bit reversal (LSB-first -> MSB-first)
-                        let (byte1, byte2) = if self.bit_order == BitOrder::LsbFirst {
-                            (reverse_bits(dsd_byte1), reverse_bits(dsd_byte2))
-                        } else {
-                            (dsd_byte1, dsd_byte2)
-                        };
-
-                        // Pack into 24-bit DoP sample: [marker, byte1, byte2]
-                        // For 32-bit output (S32_LE), left-align by shifting left 8 bits
-                        // Result: [marker][byte1][byte2][0x00]
-                        let dop_sample = ((marker as i32) << 24)
-                            | ((byte1 as i32) << 16)
-                            | ((byte2 as i32) << 8);
-
-                        output.push(dop_sample);
-                    }
-                }
-            }
-            ChannelDataLayout::Interleaved => {
-                // Interleaved layout: [L0, R0, L1, R1, L2, R2, ...]
-                let num_frames = dsd_data.len() / (self.channels * dsd_bytes_per_channel_per_frame);
-
-                // Reserve space for output
-                output.clear();
-                output.reserve(num_frames * self.channels);
-
-                for frame_idx in 0..num_frames {
-                    // Alternate marker for each frame
-                    let marker = if self.marker_toggle {
-                        DOP_MARKER_2
-                    } else {
-                        DOP_MARKER_1
-                    };
-                    self.marker_toggle = !self.marker_toggle;
-
-                    // Process each channel
-                    for ch in 0..self.channels {
-                        // Calculate offset in interleaved layout
-                        let dsd_offset =
-                            (frame_idx * self.channels + ch) * dsd_bytes_per_channel_per_frame;
-
-                        // Guard against a truncated trailing frame: stop
-                        // encoding rather than panic on short input.
-                        if dsd_offset + 1 >= dsd_data.len() {
-                            break;
-                        }
-
-                        // Get 2 bytes of DSD data for this channel
-                        let dsd_byte1 = dsd_data[dsd_offset];
-                        let dsd_byte2 = dsd_data[dsd_offset + 1];
-
-                        // Apply bit reversal (LSB-first -> MSB-first)
-                        let (byte1, byte2) = if self.bit_order == BitOrder::LsbFirst {
-                            (reverse_bits(dsd_byte1), reverse_bits(dsd_byte2))
-                        } else {
-                            (dsd_byte1, dsd_byte2)
-                        };
-
-                        // Pack into 24-bit DoP sample: [marker, byte1, byte2]
-                        // For 32-bit output (S32_LE), left-align by shifting left 8 bits
-                        // Result: [marker][byte1][byte2][0x00]
-                        let dop_sample = ((marker as i32) << 24)
-                            | ((byte1 as i32) << 16)
-                            | ((byte2 as i32) << 8);
-
-                        output.push(dop_sample);
-                    }
-                }
+    /// Encode whole interleaved frames; `bytes.len()` is a multiple of
+    /// `channels * 2`.
+    fn push_interleaved(&mut self, bytes: &[u8], output: &mut Vec<i32>) {
+        for frame in bytes.chunks_exact(self.channels * BYTES_PER_CHANNEL_FRAME) {
+            let marker = self.next_marker();
+            let (pairs, _) = frame.as_chunks::<BYTES_PER_CHANNEL_FRAME>();
+            for &[byte1, byte2] in pairs {
+                output.push(self.pack(marker, byte1, byte2));
             }
         }
     }
 
-    /// Convert DoP 24-bit samples (i32) to f32 for a float-only output API
+    /// Convert DSD samples to DoP-encoded PCM samples (24 bits left-aligned in an `i32`).
+    ///
+    /// Input: Raw DSD data (1 bit per sample, packed into bytes). `output` is
+    /// cleared and refilled.
+    ///
+    /// Handles both planar and interleaved channel layouts, and both LSB-first
+    /// and MSB-first bit orders.
+    ///
+    /// Packets may have any length: bytes that do not complete a DoP frame
+    /// (`2 * channels` bytes interleaved, 2 bytes per channel planar) are held
+    /// and prepended to the next call, so no DSD bits are lost between calls.
+    /// A planar packet is `channels` equal-length planes, so its length must be
+    /// a multiple of `channels`; any trailing `len % channels` bytes of a
+    /// malformed packet are ignored.
+    ///
+    /// DoP PCM output (always interleaved):
+    /// [L_marker_DSD0-15, R_marker_DSD0-15, ...] for each frame
+    pub fn encode(&mut self, dsd_data: &[u8], output: &mut Vec<i32>) {
+        output.clear();
+        let channels = self.channels;
+        let frame_bytes = channels * BYTES_PER_CHANNEL_FRAME;
+
+        match self.channel_layout {
+            ChannelDataLayout::Planar => {
+                // Planar layout: all bytes for channel 0, then all for channel 1.
+                // The carry holds at most one byte per channel, present for all
+                // channels or none, so it behaves as one extra leading byte.
+                let bytes_per_channel = dsd_data.len() / channels;
+                let carried = usize::from(!self.carry.is_empty());
+                let available = bytes_per_channel + carried;
+                let num_frames = available / BYTES_PER_CHANNEL_FRAME;
+                output.reserve(num_frames * channels);
+
+                let byte_at = |carry: &[u8], ch: usize, i: usize| -> u8 {
+                    if carried == 1 {
+                        if i == 0 {
+                            carry[ch]
+                        } else {
+                            dsd_data[ch * bytes_per_channel + i - 1]
+                        }
+                    } else {
+                        dsd_data[ch * bytes_per_channel + i]
+                    }
+                };
+
+                for frame_idx in 0..num_frames {
+                    let marker = self.next_marker();
+                    let base = frame_idx * BYTES_PER_CHANNEL_FRAME;
+                    for ch in 0..channels {
+                        let b1 = byte_at(&self.carry, ch, base);
+                        let b2 = byte_at(&self.carry, ch, base + 1);
+                        output.push(self.pack(marker, b1, b2));
+                    }
+                }
+
+                let used = num_frames * BYTES_PER_CHANNEL_FRAME;
+                if used < available {
+                    // Exactly one byte per channel is left over (`available - used == 1`):
+                    // the last byte of each plane. When nothing new arrived
+                    // (`available == 1` with a carry) it already is the carry.
+                    let last = available - 1;
+                    if !(carried == 1 && last == 0) {
+                        self.carry.clear();
+                        for ch in 0..channels {
+                            self.carry
+                                .push(dsd_data[ch * bytes_per_channel + last - carried]);
+                        }
+                    }
+                } else {
+                    self.carry.clear();
+                }
+            }
+            ChannelDataLayout::Interleaved => {
+                // Interleaved layout: [L0, R0, L1, R1, L2, R2, ...]
+                let mut carry = std::mem::take(&mut self.carry);
+                let mut data = dsd_data;
+                output.reserve((carry.len() + data.len()) / frame_bytes * channels);
+
+                if !carry.is_empty() {
+                    let take = (frame_bytes - carry.len()).min(data.len());
+                    carry.extend_from_slice(&data[..take]);
+                    data = &data[take..];
+                    if carry.len() == frame_bytes {
+                        self.push_interleaved(&carry, output);
+                        carry.clear();
+                    }
+                }
+
+                let whole = data.len() / frame_bytes * frame_bytes;
+                self.push_interleaved(&data[..whole], output);
+                carry.extend_from_slice(&data[whole..]);
+                self.carry = carry;
+            }
+        }
+    }
+
+    /// Convert DoP words (24 bits left-aligned in an `i32`, as produced by
+    /// [`Self::encode`]) to f32 in `[-1.0, 1.0)` for a float-only output API.
+    ///
+    /// Scales by 2^31. An `i32` whose low byte is zero converts to `f32`
+    /// exactly (24-bit mantissa), so the marker and DSD bits survive the
+    /// round trip `(f as f64 * 2^31) as i32`. The output API must neither
+    /// resample, apply gain, nor dither these values.
     pub fn to_f32_samples(dop_i32: &[i32]) -> Vec<f32> {
         dop_i32
             .iter()
-            .map(|&sample| {
-                // Normalize 24-bit to f32 range [-1.0, 1.0]
-                // 24-bit range: -8388608 to 8388607
-                (sample as f32) / 8388608.0
-            })
+            .map(|&sample| (sample as f32) / 2_147_483_648.0)
             .collect()
     }
 }
+
+/// DSD bytes per channel in one DoP frame (16 DSD bits).
+const BYTES_PER_CHANNEL_FRAME: usize = 2;
 
 #[cfg(test)]
 mod tests {
@@ -322,7 +378,8 @@ mod tests {
 
         // A naive `len / bytes_per_channel_per_frame` calculation (ignoring
         // channel count entirely) would predict 11 / 2 = 5 "frames"; only
-        // whole multi-channel frames that fully fit are actually produced.
+        // whole multi-channel frames that fully fit are produced now, the
+        // trailing 3 bytes are carried to the next call.
         let naive_frames = dsd_data.len() / 2;
         let produced_frames = output.len() / 2; // 2 channels per frame
         assert!(produced_frames < naive_frames);
@@ -349,6 +406,173 @@ mod tests {
         // 48000 Hz is ordinary PCM, not a power-of-two multiple of DSD64.
         let encoder = DopEncoder::new(48000, 2, ChannelDataLayout::Planar, BitOrder::MsbFirst);
         assert!(encoder.is_err());
+    }
+
+    #[test]
+    fn dop_encoder_rejects_zero_channels() {
+        for layout in [ChannelDataLayout::Planar, ChannelDataLayout::Interleaved] {
+            assert!(DopEncoder::new(2822400, 0, layout, BitOrder::MsbFirst).is_err());
+        }
+    }
+
+    #[test]
+    fn dop_encoder_rejects_48k_family() {
+        // 3.072 MHz is DSD64 at 48 kHz: documented as unsupported.
+        assert!(
+            DopEncoder::new(3_072_000, 2, ChannelDataLayout::Planar, BitOrder::MsbFirst).is_err()
+        );
+    }
+
+    fn stream(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+            .collect()
+    }
+
+    /// Encoding a stream in arbitrarily split packets must equal encoding it
+    /// in one go: no DSD bits dropped, markers alternate across calls.
+    #[test]
+    fn interleaved_split_packets_match_one_shot() {
+        let data = stream(48); // 2 ch -> 12 frames
+        let new = || {
+            DopEncoder::new(
+                2822400,
+                2,
+                ChannelDataLayout::Interleaved,
+                BitOrder::LsbFirst,
+            )
+            .unwrap()
+        };
+        let mut whole = Vec::new();
+        new().encode(&data, &mut whole);
+        assert_eq!(whole.len(), 24);
+
+        for split in [1, 3, 5, 7, 11, 13, 45] {
+            let mut enc = new();
+            let (mut got, mut tmp) = (Vec::new(), Vec::new());
+            for part in [&data[..split], &data[split..split + 2], &data[split + 2..]] {
+                enc.encode(part, &mut tmp);
+                got.extend_from_slice(&tmp);
+            }
+            assert_eq!(got, whole, "split at {split}");
+        }
+        // Markers alternate once per frame across the whole stream.
+        for (i, frame) in whole.chunks(2).enumerate() {
+            let want = if i % 2 == 0 {
+                DOP_MARKER_1
+            } else {
+                DOP_MARKER_2
+            };
+            assert_eq!((frame[0] >> 24) as u8, want);
+            assert_eq!((frame[1] >> 24) as u8, want);
+        }
+    }
+
+    #[test]
+    fn planar_odd_packets_carry_bytes_per_channel() {
+        // Two planar packets of 3 bytes per channel (stereo). Stream per
+        // channel: 6 bytes -> 3 frames; equals one planar packet of 6 bytes/ch.
+        let (l, r) = (stream(6), stream(12)[6..].to_vec());
+        let planar = |l: &[u8], r: &[u8]| [l, r].concat();
+        let new =
+            || DopEncoder::new(2822400, 2, ChannelDataLayout::Planar, BitOrder::MsbFirst).unwrap();
+
+        let mut whole = Vec::new();
+        new().encode(&planar(&l, &r), &mut whole);
+        assert_eq!(whole.len(), 6);
+
+        let mut enc = new();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        enc.encode(&planar(&l[..3], &r[..3]), &mut a);
+        assert_eq!(a.len(), 2, "one frame; one byte per channel carried");
+        enc.encode(&planar(&l[3..], &r[3..]), &mut b);
+        assert_eq!(b.len(), 4);
+        a.extend_from_slice(&b);
+        assert_eq!(a, whole);
+
+        // A packet too short to complete a frame yields nothing but is kept.
+        let mut enc = new();
+        let mut out = Vec::new();
+        enc.encode(&planar(&l[..1], &r[..1]), &mut out);
+        assert!(out.is_empty());
+        enc.encode(&planar(&l[1..2], &r[1..2]), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], dop_word(DOP_MARKER_1, l[0], l[1]));
+        assert_eq!(out[1], dop_word(DOP_MARKER_1, r[0], r[1]));
+        // Single carried byte meets a single new byte per channel twice in a row.
+        enc.encode(&planar(&l[2..3], &r[2..3]), &mut out);
+        assert!(out.is_empty());
+        enc.encode(&planar(&l[3..4], &r[3..4]), &mut out);
+        assert_eq!(out[0], dop_word(DOP_MARKER_2, l[2], l[3]));
+        assert_eq!(out[1], dop_word(DOP_MARKER_2, r[2], r[3]));
+    }
+
+    #[test]
+    fn lsb_first_reverses_bits_msb_first_does_not() {
+        let mut lsb = DopEncoder::new(
+            2822400,
+            1,
+            ChannelDataLayout::Interleaved,
+            BitOrder::LsbFirst,
+        )
+        .unwrap();
+        let mut msb = DopEncoder::new(
+            2822400,
+            1,
+            ChannelDataLayout::Interleaved,
+            BitOrder::MsbFirst,
+        )
+        .unwrap();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        lsb.encode(&[0x01, 0x80], &mut a);
+        msb.encode(&[0x01, 0x80], &mut b);
+        assert_eq!(a, [dop_word(DOP_MARKER_1, 0x80, 0x01)]);
+        assert_eq!(b, [dop_word(DOP_MARKER_1, 0x01, 0x80)]);
+    }
+
+    #[test]
+    fn reset_restarts_marker_and_drops_carry() {
+        let mut enc = DopEncoder::new(
+            2822400,
+            1,
+            ChannelDataLayout::Interleaved,
+            BitOrder::MsbFirst,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        enc.encode(&[1, 2, 3], &mut out); // frame 1 (0x05) + 1 byte carried
+        enc.encode(&[], &mut out);
+        enc.reset();
+        enc.encode(&[4, 5], &mut out);
+        assert_eq!(out, [dop_word(DOP_MARKER_1, 4, 5)]);
+    }
+
+    #[test]
+    fn to_f32_samples_is_full_scale_and_preserves_dop_bits() {
+        let mut enc = DopEncoder::new(
+            2822400,
+            1,
+            ChannelDataLayout::Interleaved,
+            BitOrder::MsbFirst,
+        )
+        .unwrap();
+        let mut words = Vec::new();
+        enc.encode(
+            &[0xFF, 0xFF, 0x00, 0x00, 0x12, 0x34, 0xAB, 0xCD],
+            &mut words,
+        );
+        let floats = DopEncoder::to_f32_samples(&words);
+        for (&w, &f) in words.iter().zip(&floats) {
+            assert!((-1.0..1.0).contains(&f), "{f} out of range");
+            assert_eq!(
+                (f64::from(f) * 2_147_483_648.0) as i32,
+                w,
+                "bits must survive"
+            );
+        }
+        // 0x05 marker: positive, ~0.04; 0xFA marker: negative.
+        assert!(floats[0] > 0.0 && floats[0] < 0.1);
+        assert!(floats[1] < 0.0);
     }
 }
 
