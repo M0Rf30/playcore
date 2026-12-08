@@ -1139,6 +1139,20 @@ mod tests {
         }
     }
 
+    /// Reads a request through its blank line. One `read` can return only part of it; closing
+    /// the socket with request bytes unread makes the kernel reset the connection, and the
+    /// client then fails with a broken pipe or reset instead of seeing the response.
+    fn read_head(stream: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+    }
+
     fn handle(stream: TcpStream, script: &Script, server: &Handles) {
         let mut head = BufReader::new(&stream);
         let mut range = None;
@@ -1306,11 +1320,10 @@ mod tests {
             } else {
                 String::new()
             };
-            write!(
-                stream,
-                "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{range}\r\n"
-            )
-            .map_err(fail)?;
+            // One write: `write!` on a bare socket sends each format piece as its own segment.
+            let request =
+                format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{range}\r\n");
+            stream.write_all(request.as_bytes()).map_err(fail)?;
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).map_err(fail)?;
@@ -1490,8 +1503,7 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request);
+            read_head(&mut stream);
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n\
@@ -1522,8 +1534,7 @@ mod tests {
             let url = format!("http://{}/t", listener.local_addr().unwrap());
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 1024];
-                let _ = stream.read(&mut request);
+                read_head(&mut stream);
                 stream
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n\
@@ -1836,8 +1847,7 @@ mod tests {
         let url = format!("http://{}/t", listener.local_addr().unwrap());
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request);
+            read_head(&mut stream);
             stream
                 .write_all(
                     b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -1863,8 +1873,7 @@ mod tests {
             let mut held = Vec::new();
             for (i, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { break };
-                let mut request = [0; 1024];
-                let _ = stream.read(&mut request);
+                read_head(&mut stream);
                 if i == 0 {
                     let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
                     let _ = stream.write_all(headers.as_bytes());
