@@ -12,6 +12,7 @@
 //! | [`error`] | [`Error`] / [`MediaErrorKind`] |
 //! | [`mod@format`] | the shared Symphonia probe, supported extension/MIME lists, WavPack `.wvc` options |
 //! | [`decoder`] | [`SymphoniaDecoder`]: seek-accurate, gapless, chained Ogg, HE-AAC, DSD |
+//! | [`range`] | [`RangeReader`](range::RangeReader): a buffered, seekable `Read + Seek` over an HTTP resource, over the application's transport |
 //! | [`source`] | `Read`/`Seek` → Symphonia `MediaSource` adapters |
 //! | [`dsd`] | DoP encoder and DSD-to-PCM rate selection |
 //! | [`convert`] | `f32` → integer conversion, the real-time sample queue, gain ramp |
@@ -33,6 +34,7 @@ pub mod error;
 pub mod fade;
 pub mod filter;
 pub mod format;
+pub mod range;
 pub mod replaygain;
 #[cfg(feature = "resample")]
 pub mod resample;
