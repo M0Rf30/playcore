@@ -10,6 +10,7 @@ layer and the policy; playcore brings the parts that must behave identically eve
 | `error` | `Error` / `MediaErrorKind` (the Symphonia error class survives) |
 | `format` | the shared Symphonia probe, supported extension / MIME lists, WavPack `.wvc` sibling options |
 | `decoder` | `SymphoniaDecoder`: sample-accurate seek, gapless trimming, chained Ogg, HE-AAC output-format priming, raw / converted DSD |
+| `range` | `RangeReader`: a buffered, seekable `Read + Seek` over an HTTP resource (read-ahead window, seeks, resumes, `progressive` hint), over the application's `RangeFetch` transport |
 | `source` | `Read` / `Read + Seek` → Symphonia `MediaSource` adapters |
 | `dsd` | DoP encoder, DSD-to-PCM rate selection |
 | `convert` | `f32` → integer conversion, real-time sample queue, click-free gain ramp |
