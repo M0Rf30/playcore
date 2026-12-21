@@ -13,6 +13,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Fresh CI checkouts gain nothing from incremental artifacts; they only bloat the cache.
+  CARGO_INCREMENTAL: 0
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -29,6 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Use mold linker
+        if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,6 +44,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          # Only main saves: PR runs restore main's cache, and their own saves
+          # could not be restored by anyone, only evict main's from the budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         if: runner.os == 'Linux'
@@ -60,6 +69,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Use mold linker
+        if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -67,6 +80,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          # Only main saves: PR runs restore main's cache, and their own saves
+          # could not be restored by anyone, only evict main's from the budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
         run: cargo test --all-features --locked
