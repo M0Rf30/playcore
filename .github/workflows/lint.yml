@@ -17,6 +17,13 @@ on:
       - '**.yaml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   actionlint:
     name: GitHub Actions Linting
